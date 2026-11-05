@@ -1,28 +1,54 @@
 /**
- * SpeakNotes API Client for Obsidian Plugin
+ * SpeakNotes API client for the Obsidian plugin (API v1).
+ *
+ * Authentication: a long-lived API key (`sn_live_...`) that the connect code is exchanged for, sent as
+ * `Authorization: Bearer <key>`. It replaces the Firebase ID token earlier versions stored, which expired every hour.
+ * Uploads go straight to storage through /v1/uploads (presigned PUT, or 16 MiB multipart parts for big files);
+ * the old /upload-audio and /upload-video endpoints never existed on the server.
+ *
  * Uses Obsidian's requestUrl helper instead of fetch (required by Community Plugin policy).
  */
 
 import { requestUrl, type RequestUrlParam } from "obsidian";
-import type { ContentFormat, SpeakNotesNote } from "../types/speaknotes";
+import type { SpeakNotesNote } from "../types/speaknotes";
 import type { UploadOptions, UploadResponse } from "../types/plugin";
 
 interface APIClientConfig {
 	baseUrl: string;
-	token: string;
+	apiKey: string;
 }
 
 interface JsonRequestOptions {
 	method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 	body?: string;
 	headers?: Record<string, string>;
+	auth?: boolean;
 }
 
-interface UploadUrlResponse {
-	uploadUrl: string;
+interface UploadSession {
+	uploadId: string;
 	noteId: string;
-	orgId?: string;
-	contentType?: string;
+	uploadType: "single" | "multipart";
+	uploadUrl?: string;
+	headers?: Record<string, string>;
+	partSize?: number | null;
+}
+
+export interface ConnectResult {
+	apiKey: string;
+	userId: string;
+	email: string;
+}
+
+export class ApiError extends Error {
+	code: string;
+	status: number;
+
+	constructor(status: number, code: string, message: string) {
+		super(message);
+		this.status = status;
+		this.code = code;
+	}
 }
 
 const MIME_EXTENSIONS: Record<string, string> = {
@@ -57,41 +83,65 @@ function fileNameFromTitle(title: string, contentType: string): string {
 	return `${base || "recording"}.${ext}`;
 }
 
+function errorFromResponse(status: number, text: string): ApiError {
+	try {
+		const body = JSON.parse(text) as { error?: { code?: string; reason?: string; message?: string } | string };
+		if (body.error && typeof body.error === "object") {
+			return new ApiError(status, body.error.reason ?? body.error.code ?? `http_${status}`, body.error.message ?? `API error ${status}`);
+		}
+		if (typeof body.error === "string") return new ApiError(status, body.error, `API error ${status}: ${body.error}`);
+	} catch {
+		// not JSON
+	}
+	return new ApiError(status, `http_${status}`, `API error ${status}`);
+}
+
 export class SpeakNotesAPI {
 	private baseUrl: string;
-	private token: string;
+	private apiKey: string;
 
 	constructor(config: APIClientConfig) {
-		this.baseUrl = config.baseUrl;
-		this.token = config.token;
+		this.baseUrl = config.baseUrl.replace(/\/$/, "");
+		this.apiKey = config.apiKey;
+	}
+
+	setApiKey(apiKey: string): void {
+		this.apiKey = apiKey;
+	}
+
+	setBaseUrl(baseUrl: string): void {
+		this.baseUrl = baseUrl.replace(/\/$/, "");
 	}
 
 	private async request<T>(endpoint: string, options: JsonRequestOptions = {}): Promise<T> {
+		const headers: Record<string, string> = { "Content-Type": "application/json", ...(options.headers ?? {}) };
+		if (options.auth !== false) {
+			if (!this.apiKey) {
+				const err = new ApiError(401, "AUTH_EXPIRED", "Not connected. Please connect your SpeakNotes account.");
+				throw err;
+			}
+			headers.Authorization = `Bearer ${this.apiKey}`;
+		}
 		const params: RequestUrlParam = {
 			url: `${this.baseUrl}${endpoint}`,
 			method: options.method ?? "GET",
-			headers: {
-				Authorization: `Bearer ${this.token}`,
-				"Content-Type": "application/json",
-				...(options.headers ?? {}),
-			},
+			headers,
 			body: options.body,
 			throw: false,
 		};
 
 		const response = await requestUrl(params);
-		if (response.status === 401 || response.status === 403) {
-			const err = new Error("Session expired. Please reconnect your account.") as Error & {
-				code?: string;
-			};
-			err.code = "AUTH_EXPIRED";
-			throw err;
+		if (response.status === 401 && options.auth !== false) {
+			throw new ApiError(401, "AUTH_EXPIRED", "Session expired. Please reconnect your account.");
 		}
 		if (response.status < 200 || response.status >= 300) {
-			throw new Error(`API Error: ${response.status} - ${response.text}`);
+			throw errorFromResponse(response.status, response.text);
 		}
+		if (response.status === 204 || !response.text) return undefined as T;
 		return response.json as T;
 	}
+
+	// ===== Uploads =====
 
 	async uploadAudio(audioBlob: Blob, options: UploadOptions): Promise<UploadResponse> {
 		return this.uploadMedia(audioBlob, options);
@@ -101,150 +151,125 @@ export class SpeakNotesAPI {
 		return this.uploadMedia(videoBlob, options);
 	}
 
+	/** POST /v1/uploads, PUT the bytes to storage (one request, or 16 MiB parts), then POST .../complete. */
 	private async uploadMedia(fileBlob: Blob, options: UploadOptions): Promise<UploadResponse> {
 		const contentType = fileBlob.type || "application/octet-stream";
 		const fileName = options.fileName || fileNameFromTitle(options.title, contentType);
 
-		const initiated = await this.request<UploadUrlResponse>("/upload-url", {
+		const session = await this.request<UploadSession>("/v1/uploads", {
 			method: "POST",
 			body: JSON.stringify({
 				fileName,
 				contentType,
 				fileSize: fileBlob.size,
-				style: options.format,
+				title: options.title,
 				styleId: options.format,
+				source: "obsidian",
 			}),
 		});
 
-		if (!initiated.uploadUrl || !initiated.noteId) {
-			throw new Error("Failed to get upload URL");
+		if (session.uploadType === "single") {
+			if (!session.uploadUrl) throw new Error("Failed to get upload URL");
+			const put = await requestUrl({
+				url: session.uploadUrl,
+				method: "PUT",
+				headers: session.headers ?? { "Content-Type": contentType },
+				body: await fileBlob.arrayBuffer(),
+				throw: false,
+			});
+			if (put.status < 200 || put.status >= 300) throw new Error(`Upload failed: ${put.status}`);
+		} else {
+			const partSize = session.partSize ?? 16 * 1024 * 1024;
+			const count = Math.max(1, Math.ceil(fileBlob.size / partSize));
+			for (let first = 1; first <= count; first += 50) {
+				const numbers = Array.from({ length: Math.min(50, count - first + 1) }, (_, i) => first + i);
+				const signed = await this.request<{ parts: Array<{ partNumber: number; url: string }> }>(`/v1/uploads/${session.uploadId}/parts`, {
+					method: "POST",
+					body: JSON.stringify({ partNumbers: numbers }),
+				});
+				for (const part of signed.parts) {
+					const chunk = fileBlob.slice((part.partNumber - 1) * partSize, Math.min(fileBlob.size, part.partNumber * partSize));
+					const body = await chunk.arrayBuffer();
+					let ok = false;
+					for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+						const put = await requestUrl({ url: part.url, method: "PUT", body, throw: false });
+						ok = put.status >= 200 && put.status < 300;
+					}
+					if (!ok) throw new Error(`Upload failed on part ${part.partNumber}`);
+				}
+			}
 		}
 
-		const putType = initiated.contentType || contentType;
-		const putResponse = await requestUrl({
-			url: initiated.uploadUrl,
-			method: "PUT",
-			headers: {
-				"Content-Type": putType,
-			},
-			body: await fileBlob.arrayBuffer(),
-			throw: false,
-		});
-		if (putResponse.status < 200 || putResponse.status >= 300) {
-			throw new Error(`Upload failed: ${putResponse.status} - ${putResponse.text}`);
-		}
-
-		await this.request("/upload-complete", {
-			method: "POST",
-			body: JSON.stringify({
-				noteId: initiated.noteId,
-				orgId: initiated.orgId,
-			}),
-		});
-
-		return {
-			noteId: initiated.noteId,
-			status: "Uploading",
-		};
+		await this.request(`/v1/uploads/${session.uploadId}/complete`, { method: "POST", body: "{}" });
+		return { noteId: session.noteId, status: "Summarizing" };
 	}
 
-	async updateStyle(
-		noteId: string,
-		format: ContentFormat,
-		userId: string
-	): Promise<SpeakNotesNote> {
-		return this.request("/update-style", {
-			method: "POST",
-			body: JSON.stringify({
-				noteId,
-				style: format,
-				userId,
-			}),
-		});
-	}
+	// ===== Notes =====
 
-	async askQuestion(noteId: string, question: string, userId: string): Promise<{ answer: string }> {
-		return this.request("/ask-question", {
-			method: "POST",
-			body: JSON.stringify({ noteId, question, userId }),
-		});
-	}
-
-	async getNotes(params?: {
-		updatedAfter?: string;
-		folderId?: string;
-		status?: string;
-		limit?: number;
-	}): Promise<SpeakNotesNote[]> {
+	async getNotes(params?: { updatedAfter?: string; folderId?: string; status?: string; limit?: number }): Promise<SpeakNotesNote[]> {
 		const queryParams = new URLSearchParams();
 		if (params?.updatedAfter) queryParams.set("updatedAfter", params.updatedAfter);
 		if (params?.folderId) queryParams.set("folderId", params.folderId);
 		if (params?.status) queryParams.set("status", params.status);
 		if (params?.limit) queryParams.set("limit", params.limit.toString());
-
 		const query = queryParams.toString();
-		return this.request(`/api/v1/notes${query ? `?${query}` : ""}`);
+		const res = await this.request<{ data: SpeakNotesNote[] }>(`/v1/notes${query ? `?${query}` : ""}`);
+		return res.data;
 	}
 
 	async getNote(noteId: string): Promise<SpeakNotesNote> {
-		return this.request(`/api/v1/notes/${noteId}`);
+		return this.request(`/v1/notes/${encodeURIComponent(noteId)}`);
 	}
 
-	async getNoteStatus(noteId: string): Promise<{ status: string; note?: SpeakNotesNote }> {
-		return this.request(`/api/v1/notes/${noteId}/status`);
+	async getNoteStatus(noteId: string): Promise<{ status: string; isComplete: boolean; hasError: boolean; errorMessage: string | null }> {
+		return this.request(`/v1/notes/${encodeURIComponent(noteId)}/status`);
 	}
 
-	setToken(token: string): void {
-		this.token = token;
-	}
-
-	setBaseUrl(baseUrl: string): void {
-		this.baseUrl = baseUrl;
-	}
-
-	// ============================================================================
-	// Obsidian Integration API Endpoints
-	// ============================================================================
-
-	async connectObsidian(): Promise<{ success: boolean; message: string }> {
-		return this.request("/integrations/obsidian/connect", {
+	/** A finished note from text (Markdown) that already exists, e.g. a vault file. */
+	async importNote(data: { title: string; content: string; format?: string; folderId?: string | null }): Promise<SpeakNotesNote> {
+		return this.request("/v1/notes", {
 			method: "POST",
+			body: JSON.stringify({ ...data, source: "obsidian" }),
 		});
 	}
 
-	async exchangeConnectCode(
-		code: string
-	): Promise<{ token: string; userId: string; email: string }> {
+	// ===== Connection =====
+
+	/** Exchanges the one-time code from speaknotes.io for this vault's API key. */
+	async exchangeConnectCode(code: string, vaultName?: string, pluginVersion?: string): Promise<ConnectResult> {
 		const response = await requestUrl({
-			url: `${this.baseUrl}/integrations/obsidian/exchange-code`,
+			url: `${this.baseUrl}/v1/integrations/obsidian/exchange-code`,
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ code }),
+			body: JSON.stringify({ code, vaultName, pluginVersion }),
 			throw: false,
 		});
-		if (response.status === 404) {
-			throw new Error("Code not found. Generate a new code on speaknotes.io.");
-		}
-		if (response.status === 410) {
-			throw new Error("Code expired or already used. Generate a new code.");
-		}
-		if (response.status < 200 || response.status >= 300) {
-			throw new Error(`Failed to exchange code: ${response.status} ${response.text}`);
-		}
-		return response.json as { token: string; userId: string; email: string };
+		if (response.status === 404) throw new Error("Code not found. Generate a new code on speaknotes.io.");
+		if (response.status === 410) throw new Error("Code expired or already used. Generate a new code.");
+		if (response.status === 429) throw new Error("Too many attempts. Try again later.");
+		if (response.status < 200 || response.status >= 300) throw errorFromResponse(response.status, response.text);
+		const body = response.json as { apiKey?: string; token?: string; userId: string; email: string | null };
+		const apiKey = body.apiKey ?? body.token;
+		if (!apiKey) throw new Error("The server didn't return a key. Try again.");
+		return { apiKey, userId: body.userId, email: body.email ?? "" };
+	}
+
+	async connectObsidian(vaultName?: string): Promise<{ success: boolean; message: string }> {
+		return this.request("/v1/integrations/obsidian/connect", { method: "POST", body: JSON.stringify({ vaultName }) });
+	}
+
+	/** Signs this vault out: revokes only this vault's key (other vaults stay connected). */
+	async revokeKey(): Promise<void> {
+		await this.request("/v1/integrations/keys/current", { method: "DELETE" });
 	}
 
 	async getObsidianStatus(): Promise<{
 		connected: boolean;
-		settings?: {
-			autoExport?: boolean;
-			autoSync?: boolean;
-			syncInterval?: number;
-		};
+		settings?: { autoExport?: boolean; autoSync?: boolean; syncInterval?: number };
 		connectedAt?: string;
 		lastSyncAt?: string;
 	}> {
-		return this.request("/integrations/obsidian/status");
+		return this.request("/v1/integrations/obsidian/status");
 	}
 
 	async updateObsidianSettings(settings: {
@@ -253,23 +278,15 @@ export class SpeakNotesAPI {
 		defaultFormat?: string;
 		autoExport?: boolean;
 	}): Promise<{ success: boolean; message: string }> {
-		return this.request("/integrations/obsidian/settings", {
-			method: "PUT",
-			body: JSON.stringify(settings),
-		});
+		return this.request("/v1/integrations/obsidian/settings", { method: "PUT", body: JSON.stringify(settings) });
 	}
 
+	/** Disconnects Obsidian for the whole account and signs out every vault. */
 	async disconnectObsidian(): Promise<{ success: boolean; message: string }> {
-		return this.request("/integrations/obsidian", {
-			method: "DELETE",
-		});
+		return this.request("/v1/integrations/obsidian", { method: "DELETE" });
 	}
 
-	async getObsidianNotes(params?: {
-		updatedAfter?: string;
-		status?: string;
-		limit?: number;
-	}): Promise<{
+	async getObsidianNotes(params?: { updatedAfter?: string; status?: string; limit?: number }): Promise<{
 		data: SpeakNotesNote[];
 		count: number;
 		hasMore: boolean;
@@ -278,63 +295,34 @@ export class SpeakNotesAPI {
 		if (params?.updatedAfter) queryParams.set("updatedAfter", params.updatedAfter);
 		if (params?.status) queryParams.set("status", params.status);
 		if (params?.limit) queryParams.set("limit", params.limit.toString());
-
 		const query = queryParams.toString();
-		return this.request(`/integrations/obsidian/notes${query ? `?${query}` : ""}`);
+		return this.request(`/v1/integrations/obsidian/notes${query ? `?${query}` : ""}`);
 	}
 
-	async getObsidianFolders(): Promise<{
-		data: Array<{ id: string; name: string; parentId?: string }>;
-	}> {
-		return this.request("/integrations/obsidian/folders");
+	async getObsidianFolders(): Promise<{ data: Array<{ id: string; name: string; parentId?: string }> }> {
+		const res = await this.request<{ data: Array<{ id: string; name: string; parentId?: string | null }> }>("/v1/integrations/obsidian/folders");
+		return { data: res.data.map((f) => ({ id: f.id, name: f.name, parentId: f.parentId ?? undefined })) };
 	}
 
-	async markNoteExported(noteId: string): Promise<{
-		success: boolean;
-		note: SpeakNotesNote;
-	}> {
-		return this.request("/integrations/obsidian/export", {
-			method: "POST",
-			body: JSON.stringify({ noteId }),
-		});
+	async markNoteExported(noteId: string): Promise<{ success: boolean; note: SpeakNotesNote }> {
+		return this.request("/v1/integrations/obsidian/export", { method: "POST", body: JSON.stringify({ noteId }) });
 	}
 
-	async bulkExportToObsidian(params?: {
-		includeAlreadyExported?: boolean;
-		updatedAfter?: string;
-	}): Promise<{
+	async bulkExportToObsidian(params?: { includeAlreadyExported?: boolean; updatedAfter?: string }): Promise<{
 		success: boolean;
 		exported: number;
 		skipped: number;
 		notes: SpeakNotesNote[];
 		folders: Array<{ id: string; name: string; parentId?: string }>;
 	}> {
-		return this.request("/integrations/obsidian/export-all", {
-			method: "POST",
-			body: JSON.stringify(params || {}),
-		});
+		return this.request("/v1/integrations/obsidian/export-all", { method: "POST", body: JSON.stringify(params || {}) });
 	}
 
 	async recordSync(): Promise<{ success: boolean }> {
-		return this.request("/integrations/obsidian/sync", {
-			method: "POST",
-		});
+		return this.request("/v1/integrations/obsidian/sync", { method: "POST", body: "{}" });
 	}
 
-	async updateNote(
-		noteId: string,
-		data: {
-			title?: string;
-			summary?: string;
-			isPinned?: boolean;
-		}
-	): Promise<{
-		success: boolean;
-		note: SpeakNotesNote;
-	}> {
-		return this.request(`/integrations/obsidian/notes/${noteId}`, {
-			method: "PATCH",
-			body: JSON.stringify(data),
-		});
+	async updateNote(noteId: string, data: { title?: string; summary?: string; isPinned?: boolean }): Promise<{ success: boolean; note: SpeakNotesNote }> {
+		return this.request(`/v1/integrations/obsidian/notes/${encodeURIComponent(noteId)}`, { method: "PATCH", body: JSON.stringify(data) });
 	}
 }

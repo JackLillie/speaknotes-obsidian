@@ -202,7 +202,7 @@ export class RecorderModal extends Modal {
 
 		try {
 			// Check authentication
-			if (!this.plugin.settings.firebaseToken) {
+			if (!this.plugin.settings.apiKey) {
 				throw new Error("Not authenticated. Please connect your SpeakNotes account.");
 			}
 
@@ -210,7 +210,7 @@ export class RecorderModal extends Modal {
 			const result = await this.plugin.api.uploadAudio(audioBlob, {
 				title,
 				format,
-				source: "obsidian-plugin",
+				source: "obsidian",
 			});
 
 			statusEl.textContent = "Processing transcription...";

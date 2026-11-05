@@ -8,6 +8,18 @@ import type SpeakNotesPlugin from "./main";
 import type { ContentFormat } from "./types/speaknotes";
 import { CONTENT_FORMATS } from "./types/plugin";
 
+/** The website that goes with an API host: api.speaknotes.io -> speaknotes.io, api-staging.speaknotes.io -> staging.speaknotes.io. */
+export function webUrlFor(apiUrl: string): string {
+	try {
+		const url = new URL(apiUrl || "https://api.speaknotes.io");
+		if (url.hostname === "localhost") return "http://localhost:5173";
+		url.hostname = url.hostname.replace(/^api[.-]/, "");
+		return url.origin;
+	} catch {
+		return "https://speaknotes.io";
+	}
+}
+
 export class SettingsTab extends PluginSettingTab {
 	plugin: SpeakNotesPlugin;
 
@@ -22,7 +34,7 @@ export class SettingsTab extends PluginSettingTab {
 
 		new Setting(containerEl).setName("Connection").setHeading();
 
-		if (this.plugin.settings.userId) {
+		if (this.plugin.isConnected()) {
 			// Connected state
 			new Setting(containerEl)
 				.setName("Connected account")
@@ -65,7 +77,7 @@ export class SettingsTab extends PluginSettingTab {
 			new Setting(containerEl)
 				.setName("Connect with a code")
 				.setDesc(
-					"If the Log in button doesn't work, generate a code at speaknotes.io/settings/integrations and paste it here."
+					"If logging in doesn't work, generate a code at speaknotes.io/settings/integrations and paste it here."
 				)
 				.addText((text) =>
 					text.setPlaceholder("ABCD2345").onChange((value) => {
@@ -201,6 +213,24 @@ export class SettingsTab extends PluginSettingTab {
 					});
 			});
 
+		new Setting(containerEl).setName("Advanced").setHeading();
+
+		new Setting(containerEl)
+			.setName("Server")
+			.setDesc("The API server this vault talks to. Change it only for testing, then reconnect.")
+			.addText((text) =>
+				text
+					.setPlaceholder("https://api.speaknotes.io")
+					.setValue(this.plugin.settings.apiUrl)
+					.onChange(async (value) => {
+						const url = value.trim().replace(/\/$/, "") || "https://api.speaknotes.io";
+						if (!/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(url) && !/^http:\/\/localhost(:\d+)?$/.test(url)) return;
+						this.plugin.settings.apiUrl = url;
+						this.plugin.api.setBaseUrl(url);
+						await this.plugin.saveSettings();
+					})
+			);
+
 		new Setting(containerEl).setName("About").setHeading();
 
 		new Setting(containerEl)
@@ -223,9 +253,9 @@ export class SettingsTab extends PluginSettingTab {
 	}
 
 	initiateLogin(): void {
-		// Open SpeakNotes web login with redirect back to Obsidian
+		// The website signs the user in, makes a one-time code and returns it to obsidian://speaknotes-auth-callback?code=...
 		const redirectUrl = "obsidian://speaknotes-auth-callback";
-		window.open(`https://speaknotes.io/auth/obsidian?redirect=${encodeURIComponent(redirectUrl)}`);
+		window.open(`${webUrlFor(this.plugin.settings.apiUrl)}/auth/obsidian?redirect=${encodeURIComponent(redirectUrl)}`);
 
 		new Notice("Opening login in your browser...");
 	}
@@ -237,15 +267,22 @@ export class SettingsTab extends PluginSettingTab {
 			return;
 		}
 		try {
-			const { token, userId, email } = await this.plugin.api.exchangeConnectCode(code);
-			await this.plugin.handleAuthCallback({ token, userId, email });
+			const result = await this.plugin.api.exchangeConnectCode(code, this.app.vault.getName(), this.plugin.manifest.version);
+			await this.plugin.completeConnection(result);
 		} catch (error) {
 			new Notice((error as Error).message || "Couldn't connect with that code.");
 		}
 	}
 
 	async handleDisconnect(): Promise<void> {
-		this.plugin.settings.firebaseToken = "";
+		// Revoke this vault's key on the server; other vaults stay connected.
+		try {
+			await this.plugin.api.revokeKey();
+		} catch {
+			// Offline or already revoked: forget it locally anyway.
+		}
+		this.plugin.settings.apiKey = "";
+		this.plugin.api.setApiKey("");
 		this.plugin.settings.userId = "";
 		this.plugin.settings.userEmail = "";
 		this.plugin.settings.lastSyncTimestamp = 0;

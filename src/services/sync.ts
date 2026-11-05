@@ -64,7 +64,7 @@ export class SyncService {
 			return;
 		}
 
-		if (!this.settings.userId || !this.settings.firebaseToken) {
+		if (!this.settings.userId || !this.settings.apiKey) {
 			new Notice("Not connected. Please connect your account.");
 			return;
 		}

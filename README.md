@@ -34,11 +34,14 @@ Transcribe and summarize audio directly in your Obsidian vault. Record voice mem
 ## Connect your account
 
 1. Open the plugin settings tab in Obsidian
-2. Click **Connect SpeakNotes**
-3. A browser tab opens at speaknotes.io to authorise the plugin
-4. After signing in, the page redirects back into Obsidian and the plugin is paired
+2. Click **Log in**
+3. A browser tab opens at speaknotes.io; sign in there
+4. The page sends a one-time code back to Obsidian (or shows it so you can paste it into **Connect with a code**)
+5. The plugin exchanges the code for a key that belongs to this vault, and the first sync starts
 
-You only need to do this once per device.
+You only need to do this once per vault. **Disconnect** in the settings signs this vault out (its key is revoked); other vaults stay connected.
+
+Upgrading from 1.x: version 2.0 talks to the SpeakNotes API v1 with a per-vault key instead of a session that expired every hour, so connect once more after updating.
 
 ## Usage
 
@@ -55,7 +58,7 @@ You only need to do this once per device.
 
 ## Privacy
 
-The plugin only sends audio you explicitly record or import. Your vault contents are never read by SpeakNotes. Authentication happens via your existing SpeakNotes account using Firebase tokens. See the [SpeakNotes privacy policy](https://speaknotes.io/privacy) for details on how we handle the data we do receive.
+The plugin only sends audio you explicitly record or import. Your vault contents are never read by SpeakNotes. The plugin keeps one API key for this vault in the plugin's settings; you can revoke it by disconnecting, or from the integrations page in your SpeakNotes settings. See the [SpeakNotes privacy policy](https://speaknotes.io/privacy) for details on how we handle the data we do receive.
 
 ## Support
 

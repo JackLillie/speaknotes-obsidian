@@ -8,8 +8,10 @@ import type { ContentFormat } from "./speaknotes";
  * Plugin settings stored in Obsidian
  */
 export interface SpeakNotesSettings {
-	// Authentication
-	firebaseToken: string;
+	// Authentication: a long-lived API key (sn_live_...) from the connect-code exchange
+	apiKey: string;
+	/** Set by plugin versions before 2.0 (a Firebase ID token that expired hourly); cleared on load. */
+	firebaseToken?: string;
 	userId: string;
 	userEmail: string;
 	apiUrl: string;
@@ -31,7 +33,7 @@ export interface SpeakNotesSettings {
  * Default settings
  */
 export const DEFAULT_SETTINGS: SpeakNotesSettings = {
-	firebaseToken: "",
+	apiKey: "",
 	userId: "",
 	userEmail: "",
 	apiUrl: "https://api.speaknotes.io",
@@ -51,7 +53,7 @@ export const DEFAULT_SETTINGS: SpeakNotesSettings = {
 export interface UploadOptions {
 	title: string;
 	format: ContentFormat;
-	source: "obsidian-plugin";
+	source: "obsidian";
 	fileName?: string;
 }
 

@@ -24,6 +24,7 @@ export default class SpeakNotesPlugin extends Plugin {
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
+		await this.migrateLegacyAuth();
 
 		initSentry(this.manifest.version);
 		if (this.settings.userId) {
@@ -36,7 +37,7 @@ export default class SpeakNotesPlugin extends Plugin {
 		// Initialize API client
 		this.api = new SpeakNotesAPI({
 			baseUrl: this.settings.apiUrl || "https://api.speaknotes.io",
-			token: this.settings.firebaseToken,
+			apiKey: this.settings.apiKey,
 		});
 
 		// Initialize sync service
@@ -44,7 +45,7 @@ export default class SpeakNotesPlugin extends Plugin {
 
 		// Initialize status bar
 		this.statusBarManager = new StatusBarManager(this, this.syncService);
-		this.statusBarManager.setConnected(!!this.settings.userId);
+		this.statusBarManager.setConnected(this.isConnected());
 		this.statusBarManager.init();
 
 		// Register sidebar view
@@ -160,7 +161,7 @@ export default class SpeakNotesPlugin extends Plugin {
 		});
 
 		// Auto-sync on startup if configured
-		if (this.settings.autoSync && this.settings.userId) {
+		if (this.settings.autoSync && this.isConnected()) {
 			// Delay sync to allow Obsidian to fully load
 			this.registerInterval(
 				window.setTimeout(() => {
@@ -170,7 +171,7 @@ export default class SpeakNotesPlugin extends Plugin {
 		}
 
 		// Start periodic sync if configured
-		if (this.settings.syncInterval > 0 && this.settings.userId) {
+		if (this.settings.syncInterval > 0 && this.isConnected()) {
 			this.syncService.startPeriodicSync();
 		}
 
@@ -189,7 +190,26 @@ export default class SpeakNotesPlugin extends Plugin {
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
 		this.syncService.updateSettings(this.settings);
-		this.statusBarManager.setConnected(!!this.settings.userId);
+		this.statusBarManager.setConnected(this.isConnected());
+	}
+
+	isConnected(): boolean {
+		return Boolean(this.settings.apiKey && this.settings.userId);
+	}
+
+	/**
+	 * Versions before 2.0 stored a Firebase ID token that the new API doesn't accept (and that expired hourly anyway):
+	 * drop it so the settings tab asks for a new connect code.
+	 */
+	async migrateLegacyAuth(): Promise<void> {
+		if (this.settings.firebaseToken === undefined) return;
+		const wasConnected = Boolean(this.settings.firebaseToken) && !this.settings.apiKey;
+		delete this.settings.firebaseToken;
+		if (wasConnected) {
+			this.settings.userId = "";
+			new Notice("The plugin was updated. Reconnect your account in the plugin settings.");
+		}
+		await this.saveData(this.settings);
 	}
 
 	async activateSidebar(): Promise<void> {
@@ -246,46 +266,49 @@ export default class SpeakNotesPlugin extends Plugin {
 		return videoExtensions.includes(file.extension.toLowerCase());
 	}
 
+	/**
+	 * obsidian://speaknotes-auth-callback?code=XXXXXXXX from speaknotes.io/auth/obsidian: the one-time connect code,
+	 * exchanged here for this vault's API key. (The key itself never travels in a URL.)
+	 */
 	async handleAuthCallback(params: Record<string, string>): Promise<void> {
-		const { token, userId, email } = params;
-		addBreadcrumb("auth callback received", {
-			hasToken: !!token,
-			hasUserId: !!userId,
-		});
-
-		if (!token || !userId) {
-			captureException(new Error("Auth callback missing token or userId"), {
-				hasToken: !!token,
-				hasUserId: !!userId,
-			});
-			new Notice("Login failed, please try again.");
+		const code = params.code;
+		addBreadcrumb("auth callback received", { hasCode: !!code, hasLegacyToken: !!params.token });
+		if (!code) {
+			new Notice(params.token ? "Copy the code shown on speaknotes.io into the plugin settings to connect." : "Login failed, please try again.");
 			return;
 		}
-
 		try {
-			this.settings.firebaseToken = token;
+			const result = await this.api.exchangeConnectCode(code.trim().toUpperCase(), this.app.vault.getName(), this.manifest.version);
+			await this.completeConnection(result);
+		} catch (error) {
+			captureException(error, { stage: "exchange connect code" });
+			new Notice((error as Error).message || "Login failed, please try again.");
+		}
+	}
+
+	/** Stores the vault's key, registers the connection and runs the first sync. */
+	async completeConnection(result: { apiKey: string; userId: string; email: string }): Promise<void> {
+		const { apiKey, userId, email } = result;
+		try {
+			this.settings.apiKey = apiKey;
 			this.settings.userId = userId;
 			this.settings.userEmail = email || "";
 
 			await this.saveSettings();
 			setSentryUser({ id: userId, email: email || undefined });
 
-			// Update API client
-			this.api.setToken(token);
+			this.api.setApiKey(apiKey);
 
-			// Register the Obsidian integration on the backend
 			try {
-				await this.api.connectObsidian();
+				await this.api.connectObsidian(this.app.vault.getName());
 			} catch (error) {
 				console.error("Failed to register Obsidian integration:", error);
 				captureException(error, { stage: "connectObsidian", userId });
 			}
 
-			// Update status bar
 			this.statusBarManager.setConnected(true);
 			this.statusBarManager.setStatus("syncing");
 
-			// Trigger initial sync
 			try {
 				await this.syncService.sync();
 				this.statusBarManager.setStatus("success");
@@ -294,18 +317,14 @@ export default class SpeakNotesPlugin extends Plugin {
 				captureException(error, { stage: "initial sync", userId });
 			}
 
-			// Start periodic sync
 			if (this.settings.syncInterval > 0) {
 				this.syncService.startPeriodicSync();
 			}
 
-			// Refresh settings tab so it reflects the connected state
 			this.settingsTab.display();
-
-			// Show success notification
 			new Notice("Successfully connected!");
 		} catch (error) {
-			captureException(error, { stage: "handleAuthCallback", userId });
+			captureException(error, { stage: "completeConnection", userId });
 			new Notice("Login failed, please try again.");
 		}
 	}

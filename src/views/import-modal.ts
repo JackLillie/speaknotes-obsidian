@@ -3,7 +3,7 @@
  * Import markdown notes from Obsidian to SpeakNotes
  */
 
-import { App, Modal, Notice, TFile, Setting, requestUrl } from "obsidian";
+import { App, Modal, Notice, TFile, Setting } from "obsidian";
 import type SpeakNotesPlugin from "../main";
 import type { ContentFormat, SpeakNotesFolder } from "../types/speaknotes";
 import { CONTENT_FORMATS } from "../types/plugin";
@@ -296,28 +296,12 @@ export class ImportModal extends Modal {
 	}
 
 	async importContent(title: string, content: string): Promise<void> {
-		const cleanContent = this.removeFrontmatter(content);
-
-		const response = await requestUrl({
-			url: `${this.plugin.settings.apiUrl}/api/v1/notes/import`,
-			method: "POST",
-			headers: {
-				Authorization: `Bearer ${this.plugin.settings.firebaseToken}`,
-				"Content-Type": "application/json",
-			},
-			body: JSON.stringify({
-				title,
-				content: cleanContent,
-				format: this.selectedFormat,
-				folderId: this.selectedFolderId,
-				source: "obsidian-import",
-			}),
-			throw: false,
+		await this.plugin.api.importNote({
+			title,
+			content: this.removeFrontmatter(content),
+			format: this.selectedFormat,
+			folderId: this.selectedFolderId || null,
 		});
-
-		if (response.status < 200 || response.status >= 300) {
-			throw new Error(`API error: ${response.status} - ${response.text}`);
-		}
 	}
 
 	removeFrontmatter(content: string): string {

@@ -212,14 +212,14 @@ export class ExportModal extends Modal {
 				result = await this.plugin.api.uploadAudio(blob, {
 					title,
 					format,
-					source: "obsidian-plugin",
+					source: "obsidian",
 					fileName: file.name,
 				});
 			} else if (this.isVideoFile(file)) {
 				result = await this.plugin.api.uploadVideo(blob, {
 					title,
 					format,
-					source: "obsidian-plugin",
+					source: "obsidian",
 					fileName: file.name,
 				});
 			} else {
