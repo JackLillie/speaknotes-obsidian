@@ -3,12 +3,31 @@
  * Browse and manage SpeakNotes library within Obsidian
  */
 
-import { ItemView, WorkspaceLeaf, setIcon, MarkdownView } from "obsidian";
+import { App, ItemView, MarkdownView, Modal, WorkspaceLeaf, setIcon } from "obsidian";
 import type SpeakNotesPlugin from "../main";
 import type { SpeakNotesNote, SpeakNotesFolder } from "../types/speaknotes";
 import { captureException } from "../lib/sentry";
 
 export const VIEW_TYPE_SIDEBAR = "speaknotes-sidebar";
+
+const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+	month: "short",
+	day: "numeric",
+	year: "numeric",
+});
+const SEARCH_DEBOUNCE_MS = 100;
+
+interface IndexedNote {
+	note: SpeakNotesNote;
+	titleLower: string;
+	summaryLower: string;
+	dateLabel: string;
+}
+
+function formatDateLabel(date: Date | string): string {
+	const parsed = date instanceof Date ? date : new Date(date);
+	return Number.isNaN(parsed.getTime()) ? "" : DATE_FORMATTER.format(parsed);
+}
 
 export class SidebarView extends ItemView {
 	plugin: SpeakNotesPlugin;
@@ -17,6 +36,11 @@ export class SidebarView extends ItemView {
 	isLoading = false;
 	searchQuery = "";
 	selectedFolderId: string | null = null;
+
+	private indexedNotes: IndexedNote[] = [];
+	private listContainerEl: HTMLElement | null = null;
+	private folderContainerEl: HTMLElement | null = null;
+	private searchDebounceTimer: number | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: SpeakNotesPlugin) {
 		super(leaf);
@@ -41,6 +65,12 @@ export class SidebarView extends ItemView {
 	}
 
 	onClose(): Promise<void> {
+		if (this.searchDebounceTimer !== null) {
+			window.clearTimeout(this.searchDebounceTimer);
+			this.searchDebounceTimer = null;
+		}
+		this.listContainerEl = null;
+		this.folderContainerEl = null;
 		this.contentEl.empty();
 		return Promise.resolve();
 	}
@@ -74,38 +104,24 @@ export class SidebarView extends ItemView {
 		searchInput.value = this.searchQuery;
 		searchInput.oninput = (e) => {
 			this.searchQuery = (e.target as HTMLInputElement).value;
-			this.renderNotesList();
+			if (this.searchDebounceTimer !== null) {
+				window.clearTimeout(this.searchDebounceTimer);
+			}
+			this.searchDebounceTimer = window.setTimeout(() => {
+				this.searchDebounceTimer = null;
+				this.renderNotesList();
+			}, SEARCH_DEBOUNCE_MS);
 		};
 
-		// Folder filter
-		if (this.folders.length > 0) {
-			const folderContainer = container.createDiv("speaknotes-folder-filter");
-			const folderSelect = folderContainer.createEl("select", {
-				cls: "speaknotes-folder-select",
-			});
-
-			const allOption = folderSelect.createEl("option", {
-				value: "",
-				text: "All folders",
-			});
-			if (!this.selectedFolderId) allOption.selected = true;
-
-			for (const folder of this.folders) {
-				const option = folderSelect.createEl("option", {
-					value: folder.id,
-					text: folder.name,
-				});
-				if (folder.id === this.selectedFolderId) option.selected = true;
-			}
-
-			folderSelect.onchange = (e) => {
-				this.selectedFolderId = (e.target as HTMLSelectElement).value || null;
-				this.renderNotesList();
-			};
-		}
+		// Folder filter placeholder (updated in place when folders load without resetting search input)
+		this.folderContainerEl = container.createDiv("speaknotes-folder-filter");
+		this.renderFolderFilter();
 
 		// Notes list container
-		container.createDiv({ cls: "speaknotes-notes-list", attr: { id: "speaknotes-notes-list" } });
+		this.listContainerEl = container.createDiv({
+			cls: "speaknotes-notes-list",
+			attr: { id: "speaknotes-notes-list" },
+		});
 
 		// Render notes
 		this.renderNotesList();
@@ -122,8 +138,54 @@ export class SidebarView extends ItemView {
 		}
 	}
 
+	private renderFolderFilter(): void {
+		const folderContainer = this.folderContainerEl;
+		if (!folderContainer) return;
+		folderContainer.empty();
+
+		if (this.folders.length === 0) {
+			folderContainer.toggleClass("is-hidden", true);
+			return;
+		}
+		folderContainer.toggleClass("is-hidden", false);
+
+		const folderSelect = folderContainer.createEl("select", {
+			cls: "speaknotes-folder-select",
+		});
+
+		const allOption = folderSelect.createEl("option", {
+			value: "",
+			text: "All folders",
+		});
+		if (!this.selectedFolderId) allOption.selected = true;
+
+		for (const folder of this.folders) {
+			const option = folderSelect.createEl("option", {
+				value: folder.id,
+				text: folder.name,
+			});
+			if (folder.id === this.selectedFolderId) option.selected = true;
+		}
+
+		folderSelect.onchange = (e) => {
+			this.selectedFolderId = (e.target as HTMLSelectElement).value || null;
+			this.renderNotesList();
+		};
+	}
+
+	private rebuildIndex(): void {
+		this.indexedNotes = this.notes.map((note) => ({
+			note,
+			titleLower: (note.title || "").toLowerCase(),
+			summaryLower: (note.summary || "").toLowerCase(),
+			dateLabel: formatDateLabel(note.dateCreated),
+		}));
+	}
+
 	renderNotesList(): void {
-		const listContainer = this.contentEl.querySelector("#speaknotes-notes-list");
+		const listContainer =
+			this.listContainerEl ??
+			this.contentEl.querySelector<HTMLElement>("#speaknotes-notes-list");
 		if (!listContainer) return;
 
 		listContainer.empty();
@@ -136,22 +198,21 @@ export class SidebarView extends ItemView {
 			return;
 		}
 
-		// Filter notes
-		let filteredNotes = this.notes;
+		// Filter using pre-indexed lowercase strings
+		const query = this.searchQuery.trim().toLowerCase();
+		const selectedFolder = this.selectedFolderId;
+		const filtered: IndexedNote[] = [];
 
-		if (this.searchQuery) {
-			const query = this.searchQuery.toLowerCase();
-			filteredNotes = filteredNotes.filter(
-				(note) =>
-					note.title.toLowerCase().includes(query) || note.summary.toLowerCase().includes(query)
-			);
+		for (let i = 0; i < this.indexedNotes.length; i++) {
+			const entry = this.indexedNotes[i];
+			if (selectedFolder && entry.note.folderId !== selectedFolder) continue;
+			if (query && !entry.titleLower.includes(query) && !entry.summaryLower.includes(query)) {
+				continue;
+			}
+			filtered.push(entry);
 		}
 
-		if (this.selectedFolderId) {
-			filteredNotes = filteredNotes.filter((note) => note.folderId === this.selectedFolderId);
-		}
-
-		if (filteredNotes.length === 0) {
+		if (filtered.length === 0) {
 			listContainer.createDiv({
 				cls: "speaknotes-empty",
 				text: this.searchQuery ? "No matching summaries found" : "No summaries yet",
@@ -159,19 +220,21 @@ export class SidebarView extends ItemView {
 			return;
 		}
 
-		// Render notes
-		for (const note of filteredNotes) {
-			this.renderNoteItem(listContainer as HTMLElement, note);
+		// Batch DOM insertions into a DocumentFragment for a single layout reflow
+		const frag = createFragment();
+		for (let i = 0; i < filtered.length; i++) {
+			const entry = filtered[i];
+			frag.appendChild(this.createNoteItemEl(entry.note, entry.dateLabel));
 		}
+		listContainer.appendChild(frag);
 	}
 
-	renderNoteItem(container: HTMLElement, note: SpeakNotesNote): void {
-		const item = container.createDiv({ cls: "speaknotes-note-item" });
+	private createNoteItemEl(note: SpeakNotesNote, dateLabel: string): HTMLElement {
+		const item = createDiv({ cls: "speaknotes-note-item" });
 
 		// Note icon based on type
 		const iconContainer = item.createDiv("speaknotes-note-icon");
-		const iconName = this.getIconForType(note.type);
-		setIcon(iconContainer, iconName);
+		setIcon(iconContainer, this.getIconForType(note.type));
 
 		// Note content
 		const content = item.createDiv("speaknotes-note-content");
@@ -179,7 +242,7 @@ export class SidebarView extends ItemView {
 
 		const meta = content.createDiv("speaknotes-note-meta");
 		meta.createSpan({
-			text: this.formatDate(note.dateCreated),
+			text: dateLabel,
 			cls: "speaknotes-note-date",
 		});
 
@@ -212,13 +275,15 @@ export class SidebarView extends ItemView {
 		setIcon(insertBtn, "file-input");
 		insertBtn.onclick = (e) => {
 			e.stopPropagation();
-			void this.handleInsertNote(note);
+			this.handleInsertNote(note);
 		};
 
 		// Click to preview
 		item.onclick = () => {
-			void this.handlePreviewNote(note);
+			this.handlePreviewNote(note);
 		};
+
+		return item;
 	}
 
 	getIconForType(type: string): string {
@@ -237,14 +302,7 @@ export class SidebarView extends ItemView {
 	}
 
 	formatDate(date: Date | string): string {
-		if (!(date instanceof Date)) {
-			date = new Date(date);
-		}
-		return date.toLocaleDateString(undefined, {
-			month: "short",
-			day: "numeric",
-			year: "numeric",
-		});
+		return formatDateLabel(date);
 	}
 
 	async loadNotes(): Promise<void> {
@@ -254,23 +312,28 @@ export class SidebarView extends ItemView {
 		this.renderNotesList();
 
 		try {
-			// Use API client instead of direct Firestore access
-			const foldersResponse = await this.plugin.api.getObsidianFolders();
+			// Fetch folders and transcript-omitted notes list in parallel (transcripts load on demand).
+			const [foldersResponse, notesResponse] = await Promise.all([
+				this.plugin.api.getObsidianFolders(),
+				this.plugin.api.getObsidianNotes({
+					status: "Done",
+					includeTranscript: false,
+				}),
+			]);
+
+			const now = new Date();
 			this.folders = foldersResponse.data.map((f) => ({
 				id: f.id,
 				name: f.name,
 				parentId: f.parentId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
+				createdAt: now,
+				updatedAt: now,
 			}));
-
-			// Load notes
-			const notesResponse = await this.plugin.api.getObsidianNotes({
-				status: "Done",
-			});
 			this.notes = notesResponse.data;
+			this.rebuildIndex();
 
 			this.isLoading = false;
+			this.renderFolderFilter();
 			this.renderNotesList();
 		} catch (error) {
 			this.isLoading = false;
@@ -286,22 +349,39 @@ export class SidebarView extends ItemView {
 	}
 
 	async handleExportNote(note: SpeakNotesNote): Promise<void> {
-		// Use cached folders from loadNotes, or fetch fresh if needed
-		let folderMap: Map<string, SpeakNotesFolder>;
-		if (this.folders.length > 0) {
-			folderMap = new Map(this.folders.map((f) => [f.id, f]));
-		} else {
-			const foldersResponse = await this.plugin.api.getObsidianFolders();
-			const folders = foldersResponse.data.map((f) => ({
-				id: f.id,
-				name: f.name,
-				parentId: f.parentId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			}));
-			folderMap = new Map(folders.map((f) => [f.id, f]));
+		const folderMap = await this.getFolderMap(note);
+		const noteToExport = await this.ensureTranscriptIfNeeded(note);
+		await this.plugin.syncService.exportNoteToVault(noteToExport, folderMap);
+	}
+
+	private async getFolderMap(
+		note: SpeakNotesNote
+	): Promise<Map<string, { id: string; name: string; parentId?: string }>> {
+		if (!note.folderId || note.folderName) {
+			return new Map();
 		}
-		await this.plugin.syncService.exportNoteToVault(note, folderMap);
+		if (this.folders.length > 0) {
+			return new Map(this.folders.map((f) => [f.id, f]));
+		}
+		const foldersResponse = await this.plugin.api.getObsidianFolders();
+		return new Map(
+			foldersResponse.data.map((f) => [f.id, { id: f.id, name: f.name, parentId: f.parentId }])
+		);
+	}
+
+	private async ensureTranscriptIfNeeded(note: SpeakNotesNote): Promise<SpeakNotesNote> {
+		if (!this.plugin.settings.includeTranscription || note.originalTranscription) {
+			return note;
+		}
+		try {
+			const fullNote = await this.plugin.api.getNote(note.id);
+			if (fullNote.originalTranscription) {
+				note.originalTranscription = fullNote.originalTranscription;
+			}
+		} catch {
+			// Best effort: export with existing fields if fetching full note fails.
+		}
+		return note;
 	}
 
 	handleInsertNote(note: SpeakNotesNote): void {
@@ -318,23 +398,21 @@ export class SidebarView extends ItemView {
 	}
 
 	handlePreviewNote(note: SpeakNotesNote): void {
-		// Create a preview modal or expand the note
-		const modal = new NotePreviewModal(this.app, note, this.plugin);
+		const modal = new NotePreviewModal(this.app, note, this.plugin, this.folders);
 		modal.open();
 	}
 }
 
-// Import Modal class at the top level to avoid circular imports
-import { App, Modal } from "obsidian";
-
 class NotePreviewModal extends Modal {
 	note: SpeakNotesNote;
 	plugin: SpeakNotesPlugin;
+	folders: SpeakNotesFolder[];
 
-	constructor(app: App, note: SpeakNotesNote, plugin: SpeakNotesPlugin) {
+	constructor(app: App, note: SpeakNotesNote, plugin: SpeakNotesPlugin, folders: SpeakNotesFolder[] = []) {
 		super(app);
 		this.note = note;
 		this.plugin = plugin;
+		this.folders = folders;
 	}
 
 	onOpen(): void {
@@ -360,14 +438,31 @@ class NotePreviewModal extends Modal {
 			text: this.note.summary,
 		});
 
-		// Transcription (collapsible)
-		if (this.note.originalTranscription) {
-			const transcriptToggle = contentEl.createEl("details", {
-				cls: "speaknotes-preview-transcript",
-			});
-			transcriptToggle.createEl("summary", { text: "Full transcription" });
-			transcriptToggle.createDiv({
-				text: this.note.originalTranscription,
+		// Transcription (collapsible, lazy-loaded on expand when omitted from sidebar list)
+		const transcriptToggle = contentEl.createEl("details", {
+			cls: "speaknotes-preview-transcript",
+		});
+		transcriptToggle.createEl("summary", { text: "Full transcription" });
+		const transcriptBody = transcriptToggle.createDiv({
+			text: this.note.originalTranscription || "Expand to load transcription...",
+		});
+		let transcriptLoaded = Boolean(this.note.originalTranscription);
+		if (!transcriptLoaded) {
+			transcriptToggle.addEventListener("toggle", () => {
+				if (!transcriptToggle.open || transcriptLoaded) return;
+				transcriptLoaded = true;
+				transcriptBody.textContent = "Loading transcription...";
+				void this.plugin.api
+					.getNote(this.note.id)
+					.then((full) => {
+						this.note.originalTranscription = full.originalTranscription || "";
+						transcriptBody.textContent =
+							this.note.originalTranscription || "No transcription available.";
+					})
+					.catch(() => {
+						transcriptLoaded = false;
+						transcriptBody.textContent = "Failed to load transcription.";
+					});
 			});
 		}
 
@@ -379,15 +474,29 @@ class NotePreviewModal extends Modal {
 			cls: "mod-cta",
 		});
 		exportBtn.onclick = async () => {
-			const foldersResponse = await this.plugin.api.getObsidianFolders();
-			const folders = foldersResponse.data.map((f) => ({
-				id: f.id,
-				name: f.name,
-				parentId: f.parentId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			}));
-			const folderMap = new Map(folders.map((f) => [f.id, f]));
+			let folderMap: Map<string, { id: string; name: string; parentId?: string }>;
+			if (!this.note.folderId || this.note.folderName) {
+				folderMap = new Map();
+			} else if (this.folders.length > 0) {
+				folderMap = new Map(this.folders.map((f) => [f.id, f]));
+			} else {
+				const foldersResponse = await this.plugin.api.getObsidianFolders();
+				folderMap = new Map(
+					foldersResponse.data.map((f) => [f.id, { id: f.id, name: f.name, parentId: f.parentId }])
+				);
+			}
+
+			if (this.plugin.settings.includeTranscription && !this.note.originalTranscription) {
+				try {
+					const full = await this.plugin.api.getNote(this.note.id);
+					if (full.originalTranscription) {
+						this.note.originalTranscription = full.originalTranscription;
+					}
+				} catch {
+					// Continue exporting with available content.
+				}
+			}
+
 			await this.plugin.syncService.exportNoteToVault(this.note, folderMap);
 			this.close();
 		};

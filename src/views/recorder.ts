@@ -23,6 +23,7 @@ export class RecorderModal extends Modal {
 	seconds = 0;
 	animationFrameId: number | null = null;
 	stream: MediaStream | null = null;
+	private isClosed = false;
 
 	constructor(app: App, plugin: SpeakNotesPlugin) {
 		super(app);
@@ -106,9 +107,8 @@ export class RecorderModal extends Modal {
 			this.analyser = this.audioContext.createAnalyser();
 			this.analyser.fftSize = 256;
 			source.connect(this.analyser);
-			this.drawWaveform();
 
-			// Start recording
+			// Start recording (10s timeslice avoids 1Hz Blob/GC churn during long voice memos)
 			this.mediaRecorder = new MediaRecorder(this.stream, {
 				mimeType: this.getSupportedMimeType(),
 			});
@@ -120,8 +120,9 @@ export class RecorderModal extends Modal {
 				}
 			};
 
-			this.mediaRecorder.start(1000); // Collect data every second
+			this.mediaRecorder.start(10_000);
 			this.isRecording = true;
+			this.drawWaveform();
 			this.startTimer();
 
 			btn.textContent = "Stop recording";
@@ -169,6 +170,7 @@ export class RecorderModal extends Modal {
 
 				const mimeType = this.getSupportedMimeType();
 				const audioBlob = new Blob(this.audioChunks, { type: mimeType });
+				this.audioChunks = [];
 				await this.uploadAndProcess(audioBlob);
 
 				resolve();
@@ -247,24 +249,32 @@ export class RecorderModal extends Modal {
 		const startTime = Date.now();
 
 		while (Date.now() - startTime < maxWait) {
+			if (this.isClosed) {
+				throw new Error("Modal closed while waiting for transcription");
+			}
+			const elapsed = Date.now() - startTime;
+			const pollDelayMs = elapsed < 20_000 ? 2_000 : elapsed < 60_000 ? 3_000 : 5_000;
 			try {
-				const note = await this.plugin.api.getNote(noteId);
+				// Poll lightweight /status endpoint instead of fetching the full note payload every tick.
+				const statusResp = await this.plugin.api.getNoteStatus(noteId);
 
-				if (note.status === "Done") {
-					return note;
+				if (statusResp.status === "Done" || statusResp.isComplete) {
+					return statusResp.note ?? (await this.plugin.api.getNote(noteId));
 				}
 
-				if (note.status === "Error") {
-					throw new Error("Transcription failed");
+				if (statusResp.status === "Error" || statusResp.hasError) {
+					throw new Error(statusResp.errorMessage || "Transcription failed");
 				}
 
-				// Update status display
-				statusEl.textContent = `Status: ${note.status}...`;
+				statusEl.textContent = `Status: ${statusResp.processingStage || statusResp.status}...`;
 
-				await new Promise((resolve) => activeWindow.setTimeout(resolve, 2000));
-			} catch {
-				// Note might not exist yet, retry
-				await new Promise((resolve) => activeWindow.setTimeout(resolve, 2000));
+				await new Promise((resolve) => window.setTimeout(resolve, pollDelayMs));
+			} catch (err) {
+				if (err instanceof Error && err.message !== "API Error: 404 - Not Found" && err.message.includes("Transcription failed")) {
+					throw err;
+				}
+				// Note might not exist yet or transient error; retry
+				await new Promise((resolve) => window.setTimeout(resolve, pollDelayMs));
 			}
 		}
 
@@ -272,15 +282,15 @@ export class RecorderModal extends Modal {
 	}
 
 	async createNoteInVault(note: SpeakNotesNote): Promise<void> {
-		const foldersResponse = await this.plugin.api.getObsidianFolders();
-		const folders = foldersResponse.data.map((f) => ({
-			id: f.id,
-			name: f.name,
-			parentId: f.parentId,
-			createdAt: new Date(),
-			updatedAt: new Date(),
-		}));
-		const folderMap = new Map(folders.map((f) => [f.id, f]));
+		let folderMap: Map<string, { id: string; name: string; parentId?: string }>;
+		if (!note.folderId || note.folderName) {
+			folderMap = new Map();
+		} else {
+			const foldersResponse = await this.plugin.api.getObsidianFolders();
+			folderMap = new Map(
+				foldersResponse.data.map((f) => [f.id, { id: f.id, name: f.name, parentId: f.parentId }])
+			);
+		}
 		await this.plugin.syncService.exportNoteToVault(note, folderMap);
 	}
 
@@ -291,29 +301,37 @@ export class RecorderModal extends Modal {
 		const ctx = canvas.getContext("2d");
 		if (!ctx) return;
 
+		// Resolve theme CSS variables once outside the rAF loop (Canvas 2D does not parse var(...)).
+		const styles = getComputedStyle(canvas);
+		const bgColor = styles.getPropertyValue("--background-secondary").trim() || "#1e1e1e";
+		const strokeColor = styles.getPropertyValue("--interactive-accent").trim() || "#6366f1";
 		const dataArray = new Uint8Array(this.analyser.frequencyBinCount);
+		const sliceWidth = canvas.width / dataArray.length;
+		const halfHeight = canvas.height / 2;
+		let lastDraw = 0;
 
-		const draw = (): void => {
+		ctx.lineWidth = 2;
+
+		const draw = (now: number): void => {
 			if (!this.isRecording || !this.analyser) return;
 
 			this.animationFrameId = requestAnimationFrame(draw);
+			// Cap waveform canvas repaints to ~30fps to cut CPU/GPU usage on 60-120Hz displays.
+			if (now - lastDraw < 33) return;
+			lastDraw = now;
+
 			this.analyser.getByteTimeDomainData(dataArray);
 
-			// Clear canvas
-			ctx.fillStyle = "var(--background-primary)";
+			ctx.fillStyle = bgColor;
 			ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-			// Draw waveform
-			ctx.lineWidth = 2;
-			ctx.strokeStyle = "var(--interactive-accent)";
+			ctx.strokeStyle = strokeColor;
 			ctx.beginPath();
 
-			const sliceWidth = canvas.width / dataArray.length;
 			let x = 0;
-
 			for (let i = 0; i < dataArray.length; i++) {
 				const v = dataArray[i] / 128.0;
-				const y = (v * canvas.height) / 2;
+				const y = v * halfHeight;
 
 				if (i === 0) {
 					ctx.moveTo(x, y);
@@ -324,11 +342,11 @@ export class RecorderModal extends Modal {
 				x += sliceWidth;
 			}
 
-			ctx.lineTo(canvas.width, canvas.height / 2);
+			ctx.lineTo(canvas.width, halfHeight);
 			ctx.stroke();
 		};
 
-		draw();
+		this.animationFrameId = requestAnimationFrame(draw);
 	}
 
 	stopWaveform(): void {
@@ -352,26 +370,35 @@ export class RecorderModal extends Modal {
 
 	stopTimer(): void {
 		if (this.timerInterval !== null) {
-			activeWindow.clearInterval(this.timerInterval);
+			window.clearInterval(this.timerInterval);
 			this.timerInterval = null;
 		}
 	}
 
 	onClose(): void {
-		// Cleanup
-		if (this.isRecording && this.mediaRecorder) {
-			this.mediaRecorder.stop();
+		this.isClosed = true;
+		this.isRecording = false;
+		// Cleanup without triggering unintended upload on modal dismiss
+		if (this.mediaRecorder) {
+			this.mediaRecorder.onstop = null;
+			if (this.mediaRecorder.state !== "inactive") {
+				this.mediaRecorder.stop();
+			}
+			this.mediaRecorder = null;
 		}
 
 		if (this.stream) {
 			this.stream.getTracks().forEach((track) => track.stop());
+			this.stream = null;
 		}
 
+		this.audioChunks = [];
 		this.stopTimer();
 		this.stopWaveform();
 
 		if (this.audioContext) {
 			void this.audioContext.close();
+			this.audioContext = null;
 		}
 
 		this.contentEl.empty();

@@ -92,8 +92,12 @@ export class SettingsTab extends PluginSettingTab {
 					.setPlaceholder("Summaries")
 					.setValue(this.plugin.settings.exportFolder)
 					.onChange(async (value) => {
-						this.plugin.settings.exportFolder = value || "SpeakNotes";
-						await this.plugin.saveSettings();
+						const nextFolder = value || "SpeakNotes";
+						if (nextFolder !== this.plugin.settings.exportFolder) {
+							this.plugin.settings.exportFolder = nextFolder;
+							this.plugin.settings.lastSyncCursor = "";
+							await this.plugin.saveSettings();
+						}
 					})
 			);
 
@@ -178,7 +182,12 @@ export class SettingsTab extends PluginSettingTab {
 			.setDesc("Include the full transcription in exported notes")
 			.addToggle((toggle) =>
 				toggle.setValue(this.plugin.settings.includeTranscription).onChange(async (value) => {
+					const enabledNow = value && !this.plugin.settings.includeTranscription;
 					this.plugin.settings.includeTranscription = value;
+					if (enabledNow) {
+						// Reset incremental cursor so notes without transcripts can be refreshed if needed.
+						this.plugin.settings.lastSyncCursor = "";
+					}
 					await this.plugin.saveSettings();
 				})
 			);
@@ -249,8 +258,11 @@ export class SettingsTab extends PluginSettingTab {
 		this.plugin.settings.userId = "";
 		this.plugin.settings.userEmail = "";
 		this.plugin.settings.lastSyncTimestamp = 0;
+		this.plugin.settings.lastSyncCursor = "";
 
 		await this.plugin.saveSettings();
+		this.plugin.api.invalidateFoldersCache();
+		this.plugin.clearEmbedCache();
 
 		this.plugin.syncService.stopPeriodicSync();
 
@@ -275,26 +287,20 @@ export class SettingsTab extends PluginSettingTab {
 		new Notice("Starting force refresh...");
 
 		try {
-			const { vault, fileManager } = this.plugin.app;
-			const exportFolder = this.plugin.settings.exportFolder || "SpeakNotes";
+			const { fileManager } = this.plugin.app;
 
-			// Find and delete all synced files
-			const files = vault.getMarkdownFiles();
+			// Find all synced files via folder-scoped metadataCache scan (0 disk reads for indexed files)
+			const syncedFiles = await this.plugin.syncService.findSyncedNotes();
 			let deletedCount = 0;
 
-			for (const file of files) {
-				if (file.path.startsWith(exportFolder)) {
-					const content = await vault.read(file);
-					// Only delete files with speaknotes_id in frontmatter
-					if (content.includes("speaknotes_id:")) {
-						await fileManager.trashFile(file);
-						deletedCount++;
-					}
-				}
+			for (const file of syncedFiles.values()) {
+				await fileManager.trashFile(file);
+				deletedCount++;
 			}
 
-			// Reset last sync timestamp
+			// Reset sync watermarks so the next sync performs a full download
 			this.plugin.settings.lastSyncTimestamp = 0;
+			this.plugin.settings.lastSyncCursor = "";
 			await this.plugin.saveSettings();
 
 			new Notice(`Deleted ${deletedCount} local summaries`);

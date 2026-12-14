@@ -19,6 +19,7 @@ export interface SpeakNotesSettings {
 	autoSync: boolean;
 	syncInterval: number; // minutes
 	lastSyncTimestamp: number;
+	lastSyncCursor?: string; // ISO updatedAt watermark for incremental sync
 	enableTwoWaySync: boolean; // Push local changes back to SpeakNotes
 
 	// Content settings
@@ -39,6 +40,7 @@ export const DEFAULT_SETTINGS: SpeakNotesSettings = {
 	autoSync: true,
 	syncInterval: 30,
 	lastSyncTimestamp: 0,
+	lastSyncCursor: "",
 	enableTwoWaySync: true,
 	defaultFormat: "note",
 	exportTemplate: "",

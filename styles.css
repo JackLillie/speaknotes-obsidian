@@ -100,6 +100,10 @@
 	margin-bottom: 10px;
 }
 
+.speaknotes-folder-filter.is-hidden {
+	display: none;
+}
+
 .speaknotes-folder-select {
 	width: 100%;
 	padding: 6px;
@@ -245,7 +249,7 @@
 	color: var(--text-on-accent);
 	border: none;
 	cursor: pointer;
-	transition: all 0.15s ease;
+	transition: background-color 0.15s ease;
 }
 
 .speaknotes-record-btn:hover {

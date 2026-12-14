@@ -7,10 +7,27 @@ import type SpeakNotesPlugin from "../main";
 import { CONTENT_FORMATS } from "../types/plugin";
 import type { ContentFormat } from "../types/speaknotes";
 
+const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "wav", "ogg", "webm", "aac", "flac"]);
+const VIDEO_EXTENSIONS = new Set(["mp4", "mov", "webm", "mkv", "avi"]);
+const MIME_TYPES: Record<string, string> = {
+	mp3: "audio/mpeg",
+	m4a: "audio/mp4",
+	wav: "audio/wav",
+	ogg: "audio/ogg",
+	webm: "audio/webm",
+	aac: "audio/aac",
+	flac: "audio/flac",
+	mp4: "video/mp4",
+	mov: "video/quicktime",
+	mkv: "video/x-matroska",
+	avi: "video/x-msvideo",
+};
+
 export class ExportModal extends Modal {
 	plugin: SpeakNotesPlugin;
 	editor: Editor | null;
 	file: TFile | null;
+	private isClosed = false;
 
 	constructor(app: App, plugin: SpeakNotesPlugin, editor?: Editor, file?: TFile) {
 		super(app);
@@ -228,24 +245,30 @@ export class ExportModal extends Modal {
 
 			statusEl.textContent = "Processing transcription...";
 
-			// Wait for completion
+			// Wait for completion via lightweight /status endpoint with gentle backoff
 			const maxWait = 300000;
 			const startTime = Date.now();
 
 			while (Date.now() - startTime < maxWait) {
-				const note = await this.plugin.api.getNote(result.noteId);
+				if (this.isClosed) return;
+				const elapsed = Date.now() - startTime;
+				const pollDelayMs = elapsed < 20_000 ? 2_000 : elapsed < 60_000 ? 3_000 : 5_000;
+				const statusResp = await this.plugin.api.getNoteStatus(result.noteId);
 
-				if (note.status === "Done") {
-					// Create note in vault
-					const foldersResponse = await this.plugin.api.getObsidianFolders();
-					const folders = foldersResponse.data.map((f) => ({
-						id: f.id,
-						name: f.name,
-						parentId: f.parentId,
-						createdAt: new Date(),
-						updatedAt: new Date(),
-					}));
-					const folderMap = new Map(folders.map((f) => [f.id, f]));
+				if (statusResp.status === "Done" || statusResp.isComplete) {
+					const note = statusResp.note ?? (await this.plugin.api.getNote(result.noteId));
+					let folderMap: Map<string, { id: string; name: string; parentId?: string }>;
+					if (!note.folderId || note.folderName) {
+						folderMap = new Map();
+					} else {
+						const foldersResponse = await this.plugin.api.getObsidianFolders();
+						folderMap = new Map(
+							foldersResponse.data.map((f) => [
+								f.id,
+								{ id: f.id, name: f.name, parentId: f.parentId },
+							])
+						);
+					}
 					await this.plugin.syncService.exportNoteToVault(note, folderMap);
 
 					new Notice(`Transcribed "${note.title}"`);
@@ -253,47 +276,33 @@ export class ExportModal extends Modal {
 					return;
 				}
 
-				if (note.status === "Error") {
-					throw new Error("Transcription failed");
+				if (statusResp.status === "Error" || statusResp.hasError) {
+					throw new Error(statusResp.errorMessage || "Transcription failed");
 				}
 
-				statusEl.textContent = `Status: ${note.status}...`;
-				await new Promise((resolve) => activeWindow.setTimeout(resolve, 2000));
+				statusEl.textContent = `Status: ${statusResp.processingStage || statusResp.status}...`;
+				await new Promise((resolve) => window.setTimeout(resolve, pollDelayMs));
 			}
 
 			throw new Error("Timeout waiting for transcription");
 		} catch (error) {
-			new Notice(`Export failed: ${(error as Error).message}`);
-			this.close();
+			if (!this.isClosed) {
+				new Notice(`Export failed: ${(error as Error).message}`);
+				this.close();
+			}
 		}
 	}
 
 	isAudioFile(file: TFile): boolean {
-		const audioExtensions = ["mp3", "m4a", "wav", "ogg", "webm", "aac", "flac"];
-		return audioExtensions.includes(file.extension.toLowerCase());
+		return AUDIO_EXTENSIONS.has(file.extension.toLowerCase());
 	}
 
 	isVideoFile(file: TFile): boolean {
-		const videoExtensions = ["mp4", "mov", "webm", "mkv", "avi"];
-		return videoExtensions.includes(file.extension.toLowerCase());
+		return VIDEO_EXTENSIONS.has(file.extension.toLowerCase());
 	}
 
 	getMimeType(file: TFile): string {
-		const ext = file.extension.toLowerCase();
-		const mimeTypes: Record<string, string> = {
-			mp3: "audio/mpeg",
-			m4a: "audio/mp4",
-			wav: "audio/wav",
-			ogg: "audio/ogg",
-			webm: "audio/webm",
-			aac: "audio/aac",
-			flac: "audio/flac",
-			mp4: "video/mp4",
-			mov: "video/quicktime",
-			mkv: "video/x-matroska",
-			avi: "video/x-msvideo",
-		};
-		return mimeTypes[ext] || "application/octet-stream";
+		return MIME_TYPES[file.extension.toLowerCase()] || "application/octet-stream";
 	}
 
 	formatFileSize(bytes: number): string {
@@ -303,6 +312,7 @@ export class ExportModal extends Modal {
 	}
 
 	onClose(): void {
+		this.isClosed = true;
 		this.contentEl.empty();
 	}
 }

@@ -9,6 +9,7 @@
 		"build:production": "pnpm build && zip -r speaknotes-obsidian.zip main.js manifest.json styles.css",
 		"release": "pnpm build:production && node scripts/publish.mjs",
 		"typecheck": "tsc --noEmit",
+		"test": "bun test",
 		"lint": "eslint src/"
 	},
 	"keywords": [

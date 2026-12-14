@@ -9,6 +9,9 @@ import type { ContentFormat, SpeakNotesFolder } from "../types/speaknotes";
 import { CONTENT_FORMATS } from "../types/plugin";
 import { captureException } from "../lib/sentry";
 
+const IMPORT_CONCURRENCY = 3;
+const FRONTMATTER_STRIP_RE = /^---\r?\n[\s\S]*?\r?\n---\r?\n/;
+
 export class ImportModal extends Modal {
 	plugin: SpeakNotesPlugin;
 	file: TFile | null = null;
@@ -20,6 +23,13 @@ export class ImportModal extends Modal {
 	importMode: "single" | "multiple" = "single";
 	selectedFiles: Set<string> = new Set();
 
+	private isClosed = false;
+	private folderSelectEl: HTMLSelectElement | null = null;
+	private selectionCountEl: HTMLElement | null = null;
+	private importBtnEl: HTMLButtonElement | null = null;
+	private selectAllCbEl: HTMLInputElement | null = null;
+	private fileCheckboxes = new Map<string, HTMLInputElement>();
+
 	constructor(app: App, plugin: SpeakNotesPlugin, file?: TFile) {
 		super(app);
 		this.plugin = plugin;
@@ -27,50 +37,69 @@ export class ImportModal extends Modal {
 		this.selectedFormat = plugin.settings.defaultFormat;
 	}
 
-	async onOpen(): Promise<void> {
-		// Load folders via API
-		try {
-			const foldersResponse = await this.plugin.api.getObsidianFolders();
-			this.folders = foldersResponse.data.map((f) => ({
-				id: f.id,
-				name: f.name,
-				parentId: f.parentId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			}));
-		} catch (error) {
-			console.error("Failed to load folders:", error);
-		}
+	onOpen(): void {
+		this.isClosed = false;
 
-		// Get markdown files from export folder
-		const exportFolder = this.plugin.settings.exportFolder || "SpeakNotes";
+		// Compute local file list synchronously and render immediately (no blank modal while fetching folders).
 		this.files = this.app.vault.getMarkdownFiles().filter((f) => {
-			// Exclude files already from SpeakNotes
-			return !f.path.startsWith(exportFolder);
+			return !this.plugin.syncService.isInExportFolder(f.path);
 		});
 
 		this.render();
+
+		// Load folders in the background and populate the dropdown in place.
+		void this.plugin.api
+			.getObsidianFolders()
+			.then((foldersResponse) => {
+				if (this.isClosed) return;
+				const now = new Date();
+				this.folders = foldersResponse.data.map((f) => ({
+					id: f.id,
+					name: f.name,
+					parentId: f.parentId,
+					createdAt: now,
+					updatedAt: now,
+				}));
+				this.populateFolderDropdown();
+			})
+			.catch((error) => {
+				console.error("Failed to load folders:", error);
+			});
+	}
+
+	private populateFolderDropdown(): void {
+		const selectEl = this.folderSelectEl;
+		if (!selectEl) return;
+		const prev = this.selectedFolderId || "";
+		selectEl.empty();
+		selectEl.createEl("option", { value: "", text: "No folder" });
+		for (const folder of this.folders) {
+			selectEl.createEl("option", { value: folder.id, text: folder.name });
+		}
+		selectEl.value = prev;
 	}
 
 	render(): void {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass("speaknotes-import-modal");
+		this.fileCheckboxes.clear();
+		this.folderSelectEl = null;
+		this.selectionCountEl = null;
+		this.importBtnEl = null;
+		this.selectAllCbEl = null;
 
 		contentEl.createEl("h2", { text: "Import to cloud" });
 
 		if (this.file) {
-			// Single file mode
 			this.renderSingleFileMode();
 		} else {
-			// Multiple file selection mode
 			this.renderMultipleFileMode();
 		}
 	}
 
 	renderSingleFileMode(): void {
 		const { contentEl } = this;
-
 		if (!this.file) return;
 
 		// File info
@@ -100,11 +129,8 @@ export class ImportModal extends Modal {
 			.setName("Target folder")
 			.setDesc("Which folder to import to")
 			.addDropdown((dropdown) => {
-				dropdown.addOption("", "No folder");
-				for (const folder of this.folders) {
-					dropdown.addOption(folder.id, folder.name);
-				}
-				dropdown.setValue(this.selectedFolderId || "");
+				this.folderSelectEl = dropdown.selectEl;
+				this.populateFolderDropdown();
 				dropdown.onChange((value) => {
 					this.selectedFolderId = value || null;
 				});
@@ -117,6 +143,7 @@ export class ImportModal extends Modal {
 			cls: "mod-cta",
 			text: this.isImporting ? "Importing..." : "Import to cloud",
 		});
+		this.importBtnEl = importBtn;
 		importBtn.disabled = this.isImporting;
 		importBtn.onclick = () => this.importSingleFile();
 
@@ -150,11 +177,8 @@ export class ImportModal extends Modal {
 
 		// Folder selector
 		new Setting(contentEl).setName("Target folder").addDropdown((dropdown) => {
-			dropdown.addOption("", "No folder");
-			for (const folder of this.folders) {
-				dropdown.addOption(folder.id, folder.name);
-			}
-			dropdown.setValue(this.selectedFolderId || "");
+			this.folderSelectEl = dropdown.selectEl;
+			this.populateFolderDropdown();
 			dropdown.onChange((value) => {
 				this.selectedFolderId = value || null;
 			});
@@ -175,43 +199,54 @@ export class ImportModal extends Modal {
 				type: "checkbox",
 				attr: { id: "select-all-import" },
 			});
+			this.selectAllCbEl = selectAllCb;
+			selectAllCb.checked =
+				this.files.length > 0 && this.selectedFiles.size === this.files.length;
 			selectAllCb.onchange = () => {
 				if (selectAllCb.checked) {
-					this.files.forEach((f) => this.selectedFiles.add(f.path));
+					for (const f of this.files) this.selectedFiles.add(f.path);
+					for (const cb of this.fileCheckboxes.values()) cb.checked = true;
 				} else {
 					this.selectedFiles.clear();
+					for (const cb of this.fileCheckboxes.values()) cb.checked = false;
 				}
-				this.render();
+				this.updateMultiSelectionUi();
 			};
 			selectAllEl.createEl("label", {
 				text: `Select all (${this.files.length} files)`,
 				attr: { for: "select-all-import" },
 			});
 
-			// Files
+			// Files (batched with DocumentFragment)
 			const filesContainer = listEl.createDiv("speaknotes-import-files");
-			for (const file of this.files.slice(0, 50)) {
-				// Limit to 50 for performance
-				const itemEl = filesContainer.createDiv("speaknotes-import-item");
+			const frag = createFragment();
+			const visibleLimit = Math.min(this.files.length, 50);
+			for (let i = 0; i < visibleLimit; i++) {
+				const file = this.files[i];
+				const itemEl = createDiv("speaknotes-import-item");
 
 				const checkbox = itemEl.createEl("input", {
 					type: "checkbox",
 					attr: { id: `import-${file.path}` },
 				});
 				checkbox.checked = this.selectedFiles.has(file.path);
+				this.fileCheckboxes.set(file.path, checkbox);
 				checkbox.onchange = () => {
 					if (checkbox.checked) {
 						this.selectedFiles.add(file.path);
 					} else {
 						this.selectedFiles.delete(file.path);
 					}
+					this.updateMultiSelectionUi();
 				};
 
 				itemEl.createEl("label", {
 					text: file.basename,
 					attr: { for: `import-${file.path}` },
 				});
+				frag.appendChild(itemEl);
 			}
+			filesContainer.appendChild(frag);
 
 			if (this.files.length > 50) {
 				filesContainer.createEl("p", {
@@ -224,7 +259,7 @@ export class ImportModal extends Modal {
 		// Actions
 		const actionsEl = contentEl.createDiv("speaknotes-import-actions");
 
-		actionsEl.createSpan({
+		this.selectionCountEl = actionsEl.createSpan({
 			text: `${this.selectedFiles.size} files selected`,
 		});
 
@@ -232,6 +267,7 @@ export class ImportModal extends Modal {
 			cls: "mod-cta",
 			text: this.isImporting ? "Importing..." : "Import selected",
 		});
+		this.importBtnEl = importBtn;
 		importBtn.disabled = this.selectedFiles.size === 0 || this.isImporting;
 		importBtn.onclick = () => this.importMultipleFiles();
 
@@ -241,14 +277,31 @@ export class ImportModal extends Modal {
 		cancelBtn.onclick = () => this.close();
 	}
 
+	private updateMultiSelectionUi(): void {
+		if (this.selectionCountEl) {
+			this.selectionCountEl.textContent = `${this.selectedFiles.size} files selected`;
+		}
+		if (this.importBtnEl) {
+			this.importBtnEl.disabled = this.selectedFiles.size === 0 || this.isImporting;
+			this.importBtnEl.textContent = this.isImporting ? "Importing..." : "Import selected";
+		}
+		if (this.selectAllCbEl) {
+			this.selectAllCbEl.checked =
+				this.files.length > 0 && this.selectedFiles.size === this.files.length;
+		}
+	}
+
 	async importSingleFile(): Promise<void> {
-		if (!this.file) return;
+		if (!this.file || this.isImporting) return;
 
 		this.isImporting = true;
-		this.render();
+		if (this.importBtnEl) {
+			this.importBtnEl.disabled = true;
+			this.importBtnEl.textContent = "Importing...";
+		}
 
 		try {
-			const content = await this.app.vault.read(this.file);
+			const content = await this.app.vault.cachedRead(this.file);
 			await this.importContent(this.file.basename, content);
 			new Notice(`Imported "${this.file.basename}" to SpeakNotes`);
 			this.close();
@@ -257,32 +310,43 @@ export class ImportModal extends Modal {
 			captureException(error, { stage: "import single file" });
 			new Notice(`Import failed: ${(error as Error).message}`);
 			this.isImporting = false;
-			this.render();
+			if (this.importBtnEl) {
+				this.importBtnEl.disabled = false;
+				this.importBtnEl.textContent = "Import to cloud";
+			}
 		}
 	}
 
 	async importMultipleFiles(): Promise<void> {
-		if (this.selectedFiles.size === 0) return;
+		if (this.selectedFiles.size === 0 || this.isImporting) return;
 
 		this.isImporting = true;
-		this.render();
+		this.updateMultiSelectionUi();
 
+		const paths = Array.from(this.selectedFiles);
+		let nextIndex = 0;
 		let successCount = 0;
 		let errorCount = 0;
 
-		for (const filePath of this.selectedFiles) {
-			const file = this.app.vault.getAbstractFileByPath(filePath);
-			if (!(file instanceof TFile)) continue;
+		const worker = async (): Promise<void> => {
+			while (nextIndex < paths.length) {
+				const filePath = paths[nextIndex++];
+				const file = this.app.vault.getAbstractFileByPath(filePath);
+				if (!(file instanceof TFile)) continue;
 
-			try {
-				const content = await this.app.vault.read(file);
-				await this.importContent(file.basename, content);
-				successCount++;
-			} catch (error) {
-				console.error(`Failed to import ${filePath}:`, error);
-				errorCount++;
+				try {
+					const content = await this.app.vault.cachedRead(file);
+					await this.importContent(file.basename, content);
+					successCount++;
+				} catch (error) {
+					console.error(`Failed to import ${filePath}:`, error);
+					errorCount++;
+				}
 			}
-		}
+		};
+
+		const workers = Math.min(IMPORT_CONCURRENCY, paths.length);
+		await Promise.all(Array.from({ length: workers }, worker));
 
 		this.isImporting = false;
 
@@ -321,7 +385,7 @@ export class ImportModal extends Modal {
 	}
 
 	removeFrontmatter(content: string): string {
-		const frontmatterMatch = content.match(/^---\n[\s\S]*?\n---\n/);
+		const frontmatterMatch = content.match(FRONTMATTER_STRIP_RE);
 		if (frontmatterMatch) {
 			return content.slice(frontmatterMatch[0].length).trim();
 		}
@@ -329,6 +393,12 @@ export class ImportModal extends Modal {
 	}
 
 	onClose(): void {
+		this.isClosed = true;
+		this.fileCheckboxes.clear();
+		this.folderSelectEl = null;
+		this.selectionCountEl = null;
+		this.importBtnEl = null;
+		this.selectAllCbEl = null;
 		this.contentEl.empty();
 	}
 }
