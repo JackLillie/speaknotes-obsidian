@@ -15,6 +15,8 @@ export class StatusBarManager {
 	currentStatus: SyncStatus = "idle";
 	lastSyncTime: Date | null = null;
 	isConnected = false;
+	private resetTimeoutId: number | null = null;
+	private lastRenderedKey = "";
 
 	constructor(plugin: Plugin, syncService: SyncService) {
 		this.plugin = plugin;
@@ -37,44 +39,57 @@ export class StatusBarManager {
 	update(): void {
 		if (!this.statusBarEl) return;
 
+		const label =
+			this.currentStatus === "syncing"
+				? "Syncing..."
+				: this.currentStatus === "success"
+					? this.lastSyncTime
+						? `Synced ${this.formatRelativeTime(this.lastSyncTime)}`
+						: "Synced"
+					: this.currentStatus === "error"
+						? "Sync error"
+						: this.currentStatus === "offline"
+							? "Offline"
+							: this.isConnected
+								? "SpeakNotes"
+								: "Not connected";
+
+		const renderKey = `${this.currentStatus}|${this.isConnected}|${label}`;
+		if (renderKey === this.lastRenderedKey) return;
+		this.lastRenderedKey = renderKey;
+
 		this.statusBarEl.empty();
 
 		// Icon
 		const icon = this.statusBarEl.createSpan({ cls: "speaknotes-status-icon" });
 
 		// Text
-		const text = this.statusBarEl.createSpan({ cls: "speaknotes-status-text" });
+		const text = this.statusBarEl.createSpan({ cls: "speaknotes-status-text", text: label });
+		void text;
 
 		switch (this.currentStatus) {
 			case "syncing":
 				this.renderSyncingIcon(icon);
 				icon.addClass("speaknotes-status-syncing");
-				text.textContent = "Syncing...";
 				break;
 
 			case "success":
 				this.renderCheckIcon(icon);
 				icon.addClass("speaknotes-status-success");
-				text.textContent = this.lastSyncTime
-					? `Synced ${this.formatRelativeTime(this.lastSyncTime)}`
-					: "Synced";
 				break;
 
 			case "error":
 				this.renderErrorIcon(icon);
 				icon.addClass("speaknotes-status-error");
-				text.textContent = "Sync error";
 				break;
 
 			case "offline":
 				this.renderOfflineIcon(icon);
 				icon.addClass("speaknotes-status-offline");
-				text.textContent = "Offline";
 				break;
 
 			default: // idle
 				this.renderIdleIcon(icon);
-				text.textContent = this.isConnected ? "SpeakNotes" : "Not connected";
 		}
 	}
 
@@ -84,17 +99,19 @@ export class StatusBarManager {
 	setStatus(status: SyncStatus): void {
 		this.currentStatus = status;
 
+		if (this.resetTimeoutId !== null) {
+			window.clearTimeout(this.resetTimeoutId);
+			this.resetTimeoutId = null;
+		}
+
 		if (status === "success") {
 			this.lastSyncTime = new Date();
-
-			// Auto-reset to idle after 5 seconds (registered so Obsidian clears on unload)
-			this.plugin.registerInterval(
-				window.setTimeout(() => {
-					if (this.currentStatus === "success") {
-						this.setStatus("idle");
-					}
-				}, 5000)
-			);
+			this.resetTimeoutId = window.setTimeout(() => {
+				this.resetTimeoutId = null;
+				if (this.currentStatus === "success") {
+					this.setStatus("idle");
+				}
+			}, 5000);
 		}
 
 		this.update();
@@ -209,6 +226,11 @@ export class StatusBarManager {
 	 * Cleanup
 	 */
 	destroy(): void {
+		if (this.resetTimeoutId !== null) {
+			window.clearTimeout(this.resetTimeoutId);
+			this.resetTimeoutId = null;
+		}
+		this.lastRenderedKey = "";
 		if (this.statusBarEl) {
 			this.statusBarEl.remove();
 			this.statusBarEl = null;

@@ -8,8 +8,12 @@ import {
 
 const DSN =
 	"https://8d34b5fb91f08be40a51eee79adc86ee@o4510858594484224.ingest.de.sentry.io/4511043803742288";
+const MAX_BUFFERED_BREADCRUMBS = 20;
 
 let scope: Scope | null = null;
+let configuredRelease: string | null = null;
+let pendingUser: { id?: string; email?: string } | null = null;
+const pendingBreadcrumbs: Array<{ message: string; data?: Record<string, unknown> }> = [];
 
 /**
  * Expected "please connect / reconnect" UX — not product bugs.
@@ -37,8 +41,9 @@ function isExpectedError(error: unknown): boolean {
 	return EXPECTED_AUTH_ERROR.test(message) || EXPECTED_TRANSCRIPTION_ERROR.test(message);
 }
 
-export function initSentry(release: string): void {
-	if (scope) return;
+function ensureScope(): Scope | null {
+	if (scope) return scope;
+	if (!configuredRelease) return null;
 
 	// Strip integrations that would auto-instrument or hijack global handlers.
 	// We only want explicit captureException calls so we don't accidentally
@@ -53,24 +58,42 @@ export function initSentry(release: string): void {
 
 	const client = new BrowserClient({
 		dsn: DSN,
-		release: `speaknotes-obsidian@${release}`,
+		release: `speaknotes-obsidian@${configuredRelease}`,
 		environment: "production",
 		integrations,
 		transport: makeFetchTransport,
 		stackParser: defaultStackParser,
-		// Don't send personally identifiable info from the URL/UA by default.
-		sendDefaultPii: false,
 	});
 
 	scope = new Scope();
 	scope.setClient(client);
 	client.init();
 	scope.setTag("source", "obsidian-plugin");
+	if (pendingUser) scope.setUser(pendingUser);
+	for (const crumb of pendingBreadcrumbs) {
+		scope.addBreadcrumb({ message: crumb.message, data: crumb.data, level: "info" });
+	}
+	pendingBreadcrumbs.length = 0;
+	return scope;
+}
+
+/**
+ * Records release metadata without eagerly instantiating Sentry's BrowserClient at plugin startup.
+ * The client is initialized lazily on the first captureException() call.
+ */
+export function initSentry(release: string): void {
+	configuredRelease = release;
+}
+
+export function isSentryInitialized(): boolean {
+	return scope !== null;
 }
 
 export function setSentryUser(user: { id?: string; email?: string } | null): void {
-	if (!scope) return;
-	scope.setUser(user);
+	pendingUser = user;
+	if (scope) {
+		scope.setUser(user);
+	}
 }
 
 export function captureException(
@@ -80,16 +103,17 @@ export function captureException(
 	if (isExpectedError(error)) {
 		return;
 	}
-	if (!scope) {
+	const activeScope = ensureScope();
+	if (!activeScope) {
 		console.error("[speaknotes] sentry not initialised:", error);
 		return;
 	}
 	if (context) {
-		const child = scope.clone();
+		const child = activeScope.clone();
 		child.setExtras(context);
 		child.captureException(error);
 	} else {
-		scope.captureException(error);
+		activeScope.captureException(error);
 	}
 }
 
@@ -97,6 +121,12 @@ export function addBreadcrumb(
 	message: string,
 	data?: Record<string, unknown>
 ): void {
-	if (!scope) return;
-	scope.addBreadcrumb({ message, data, level: "info" });
+	if (scope) {
+		scope.addBreadcrumb({ message, data, level: "info" });
+		return;
+	}
+	if (pendingBreadcrumbs.length >= MAX_BUFFERED_BREADCRUMBS) {
+		pendingBreadcrumbs.shift();
+	}
+	pendingBreadcrumbs.push({ message, data });
 }

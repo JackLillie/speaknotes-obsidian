@@ -9,6 +9,7 @@
 		"build:production": "pnpm build && zip -r speaknotes-obsidian.zip main.js manifest.json styles.css",
 		"release": "pnpm build:production && node scripts/publish.mjs",
 		"typecheck": "tsc --noEmit",
+		"test": "bun test",
 		"lint": "eslint src/"
 	},
 	"keywords": [
@@ -22,6 +23,7 @@
 	"author": "SpeakNotes",
 	"license": "MIT",
 	"devDependencies": {
+		"@eslint/js": "^9.35.0",
 		"@types/node": "^22.15.3",
 		"@typescript-eslint/eslint-plugin": "^8.42.0",
 		"@typescript-eslint/parser": "^8.42.0",
@@ -30,7 +32,8 @@
 		"eslint": "^9.35.0",
 		"eslint-plugin-obsidianmd": "^0.2.7",
 		"obsidian": "^1.7.2",
-		"typescript": "^5.8.3"
+		"typescript": "^5.8.3",
+		"typescript-eslint": "^8.42.0"
 	},
 	"dependencies": {
 		"@aws-sdk/client-s3": "^3.705.0",

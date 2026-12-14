@@ -96,9 +96,31 @@ function errorFromResponse(status: number, text: string): ApiError {
 	return new ApiError(status, `http_${status}`, `API error ${status}`);
 }
 
+const FOLDERS_CACHE_TTL_MS = 60_000;
+
+export interface ObsidianFolderSummary {
+	id: string;
+	name: string;
+	parentId?: string;
+}
+
+export interface NoteStatusResponse {
+	id?: string;
+	status: string;
+	state?: string;
+	processingStage?: string | null;
+	isComplete?: boolean;
+	hasError?: boolean;
+	errorMessage?: string | null;
+	errorCode?: string | null;
+	note?: SpeakNotesNote;
+}
+
 export class SpeakNotesAPI {
 	private baseUrl: string;
 	private apiKey: string;
+	private foldersCache: { data: ObsidianFolderSummary[]; fetchedAt: number } | null = null;
+	private foldersInFlight: Promise<{ data: ObsidianFolderSummary[] }> | null = null;
 
 	constructor(config: APIClientConfig) {
 		this.baseUrl = config.baseUrl.replace(/\/$/, "");
@@ -107,10 +129,17 @@ export class SpeakNotesAPI {
 
 	setApiKey(apiKey: string): void {
 		this.apiKey = apiKey;
+		this.invalidateFoldersCache();
 	}
 
 	setBaseUrl(baseUrl: string): void {
 		this.baseUrl = baseUrl.replace(/\/$/, "");
+		this.invalidateFoldersCache();
+	}
+
+	invalidateFoldersCache(): void {
+		this.foldersCache = null;
+		this.foldersInFlight = null;
 	}
 
 	private async request<T>(endpoint: string, options: JsonRequestOptions = {}): Promise<T> {
@@ -206,12 +235,22 @@ export class SpeakNotesAPI {
 
 	// ===== Notes =====
 
-	async getNotes(params?: { updatedAfter?: string; folderId?: string; status?: string; limit?: number }): Promise<SpeakNotesNote[]> {
+	async getNotes(params?: {
+		updatedAfter?: string;
+		folderId?: string;
+		status?: string;
+		limit?: number;
+		includeStructured?: boolean;
+		includeDeleted?: boolean;
+	}): Promise<SpeakNotesNote[]> {
 		const queryParams = new URLSearchParams();
 		if (params?.updatedAfter) queryParams.set("updatedAfter", params.updatedAfter);
 		if (params?.folderId) queryParams.set("folderId", params.folderId);
 		if (params?.status) queryParams.set("status", params.status);
 		if (params?.limit) queryParams.set("limit", params.limit.toString());
+		if (params?.includeStructured === false) queryParams.set("includeStructured", "false");
+		if (params?.includeDeleted) queryParams.set("includeDeleted", "true");
+
 		const query = queryParams.toString();
 		const res = await this.request<{ data: SpeakNotesNote[] }>(`/v1/notes${query ? `?${query}` : ""}`);
 		return res.data;
@@ -221,7 +260,7 @@ export class SpeakNotesAPI {
 		return this.request(`/v1/notes/${encodeURIComponent(noteId)}`);
 	}
 
-	async getNoteStatus(noteId: string): Promise<{ status: string; isComplete: boolean; hasError: boolean; errorMessage: string | null }> {
+	async getNoteStatus(noteId: string): Promise<NoteStatusResponse> {
 		return this.request(`/v1/notes/${encodeURIComponent(noteId)}/status`);
 	}
 
@@ -260,6 +299,7 @@ export class SpeakNotesAPI {
 
 	/** Signs this vault out: revokes only this vault's key (other vaults stay connected). */
 	async revokeKey(): Promise<void> {
+		this.invalidateFoldersCache();
 		await this.request("/v1/integrations/keys/current", { method: "DELETE" });
 	}
 
@@ -283,10 +323,16 @@ export class SpeakNotesAPI {
 
 	/** Disconnects Obsidian for the whole account and signs out every vault. */
 	async disconnectObsidian(): Promise<{ success: boolean; message: string }> {
+		this.invalidateFoldersCache();
 		return this.request("/v1/integrations/obsidian", { method: "DELETE" });
 	}
 
-	async getObsidianNotes(params?: { updatedAfter?: string; status?: string; limit?: number }): Promise<{
+	async getObsidianNotes(params?: {
+		updatedAfter?: string;
+		status?: string;
+		limit?: number;
+		includeTranscript?: boolean;
+	}): Promise<{
 		data: SpeakNotesNote[];
 		count: number;
 		hasMore: boolean;
@@ -295,13 +341,36 @@ export class SpeakNotesAPI {
 		if (params?.updatedAfter) queryParams.set("updatedAfter", params.updatedAfter);
 		if (params?.status) queryParams.set("status", params.status);
 		if (params?.limit) queryParams.set("limit", params.limit.toString());
+		if (params?.includeTranscript === false) queryParams.set("includeTranscript", "false");
+
 		const query = queryParams.toString();
 		return this.request(`/v1/integrations/obsidian/notes${query ? `?${query}` : ""}`);
 	}
 
-	async getObsidianFolders(): Promise<{ data: Array<{ id: string; name: string; parentId?: string }> }> {
-		const res = await this.request<{ data: Array<{ id: string; name: string; parentId?: string | null }> }>("/v1/integrations/obsidian/folders");
-		return { data: res.data.map((f) => ({ id: f.id, name: f.name, parentId: f.parentId ?? undefined })) };
+	async getObsidianFolders(opts?: { force?: boolean }): Promise<{
+		data: ObsidianFolderSummary[];
+	}> {
+		if (!opts?.force && this.foldersCache && Date.now() - this.foldersCache.fetchedAt < FOLDERS_CACHE_TTL_MS) {
+			return { data: this.foldersCache.data };
+		}
+		if (!opts?.force && this.foldersInFlight) {
+			return this.foldersInFlight;
+		}
+		const req = this.request<{ data: Array<{ id: string; name: string; parentId?: string | null }> }>("/v1/integrations/obsidian/folders")
+			.then((res) => {
+				const normalized: ObsidianFolderSummary[] = res.data.map((f) => ({
+					id: f.id,
+					name: f.name,
+					parentId: f.parentId ?? undefined,
+				}));
+				this.foldersCache = { data: normalized, fetchedAt: Date.now() };
+				return { data: normalized };
+			})
+			.finally(() => {
+				if (this.foldersInFlight === req) this.foldersInFlight = null;
+			});
+		this.foldersInFlight = req;
+		return req;
 	}
 
 	async markNoteExported(noteId: string): Promise<{ success: boolean; note: SpeakNotesNote }> {

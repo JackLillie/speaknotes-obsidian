@@ -42,6 +42,7 @@ export class SettingsTab extends PluginSettingTab {
 				.addButton((btn) =>
 					btn
 						.setButtonText("Disconnect")
+						// eslint-disable-next-line @typescript-eslint/no-deprecated -- required for Obsidian minAppVersion 1.7.2
 						.setWarning()
 						.onClick(async () => {
 							await this.handleDisconnect();
@@ -57,6 +58,7 @@ export class SettingsTab extends PluginSettingTab {
 					.addButton((btn) =>
 						btn.setButtonText("Sync now").onClick(async () => {
 							await this.plugin.syncService.sync();
+							// eslint-disable-next-line @typescript-eslint/no-deprecated -- required for Obsidian minAppVersion 1.7.2
 							this.display(); // Refresh to show new timestamp
 						})
 					);
@@ -104,8 +106,12 @@ export class SettingsTab extends PluginSettingTab {
 					.setPlaceholder("Summaries")
 					.setValue(this.plugin.settings.exportFolder)
 					.onChange(async (value) => {
-						this.plugin.settings.exportFolder = value || "SpeakNotes";
-						await this.plugin.saveSettings();
+						const nextFolder = value || "SpeakNotes";
+						if (nextFolder !== this.plugin.settings.exportFolder) {
+							this.plugin.settings.exportFolder = nextFolder;
+							this.plugin.settings.lastSyncCursor = "";
+							await this.plugin.saveSettings();
+						}
 					})
 			);
 
@@ -128,6 +134,7 @@ export class SettingsTab extends PluginSettingTab {
 				slider
 					.setLimits(0, 120, 5)
 					.setValue(this.plugin.settings.syncInterval)
+					// eslint-disable-next-line @typescript-eslint/no-deprecated -- required for Obsidian minAppVersion 1.7.2
 					.setDynamicTooltip()
 					.onChange(async (value) => {
 						this.plugin.settings.syncInterval = value;
@@ -159,6 +166,7 @@ export class SettingsTab extends PluginSettingTab {
 			.addButton((btn) =>
 				btn
 					.setButtonText("Force refresh")
+					// eslint-disable-next-line @typescript-eslint/no-deprecated -- required for Obsidian minAppVersion 1.7.2
 					.setWarning()
 					.onClick(async () => {
 						const confirmed = await this.confirmForceRefresh();
@@ -190,7 +198,12 @@ export class SettingsTab extends PluginSettingTab {
 			.setDesc("Include the full transcription in exported notes")
 			.addToggle((toggle) =>
 				toggle.setValue(this.plugin.settings.includeTranscription).onChange(async (value) => {
+					const enabledNow = value && !this.plugin.settings.includeTranscription;
 					this.plugin.settings.includeTranscription = value;
+					if (enabledNow) {
+						// Reset incremental cursor so notes without transcripts can be refreshed if needed.
+						this.plugin.settings.lastSyncCursor = "";
+					}
 					await this.plugin.saveSettings();
 				})
 			);
@@ -225,9 +238,13 @@ export class SettingsTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						const url = value.trim().replace(/\/$/, "") || "https://api.speaknotes.io";
 						if (!/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(url) && !/^http:\/\/localhost(:\d+)?$/.test(url)) return;
-						this.plugin.settings.apiUrl = url;
-						this.plugin.api.setBaseUrl(url);
-						await this.plugin.saveSettings();
+						if (url !== this.plugin.settings.apiUrl) {
+							this.plugin.settings.apiUrl = url;
+							this.plugin.settings.lastSyncCursor = "";
+							this.plugin.api.setBaseUrl(url);
+							this.plugin.clearEmbedCache();
+							await this.plugin.saveSettings();
+						}
 					})
 			);
 
@@ -286,12 +303,16 @@ export class SettingsTab extends PluginSettingTab {
 		this.plugin.settings.userId = "";
 		this.plugin.settings.userEmail = "";
 		this.plugin.settings.lastSyncTimestamp = 0;
+		this.plugin.settings.lastSyncCursor = "";
 
 		await this.plugin.saveSettings();
+		this.plugin.api.invalidateFoldersCache();
+		this.plugin.clearEmbedCache();
 
 		this.plugin.syncService.stopPeriodicSync();
 
 		new Notice("Disconnected");
+		// eslint-disable-next-line @typescript-eslint/no-deprecated -- required for Obsidian minAppVersion 1.7.2
 		this.display();
 	}
 
@@ -312,26 +333,20 @@ export class SettingsTab extends PluginSettingTab {
 		new Notice("Starting force refresh...");
 
 		try {
-			const { vault, fileManager } = this.plugin.app;
-			const exportFolder = this.plugin.settings.exportFolder || "SpeakNotes";
+			const { fileManager } = this.plugin.app;
 
-			// Find and delete all synced files
-			const files = vault.getMarkdownFiles();
+			// Find all synced files via folder-scoped metadataCache scan (0 disk reads for indexed files)
+			const syncedFiles = await this.plugin.syncService.findSyncedNotes();
 			let deletedCount = 0;
 
-			for (const file of files) {
-				if (file.path.startsWith(exportFolder)) {
-					const content = await vault.read(file);
-					// Only delete files with speaknotes_id in frontmatter
-					if (content.includes("speaknotes_id:")) {
-						await fileManager.trashFile(file);
-						deletedCount++;
-					}
-				}
+			for (const file of syncedFiles.values()) {
+				await fileManager.trashFile(file);
+				deletedCount++;
 			}
 
-			// Reset last sync timestamp
+			// Reset sync watermarks so the next sync performs a full download
 			this.plugin.settings.lastSyncTimestamp = 0;
+			this.plugin.settings.lastSyncCursor = "";
 			await this.plugin.saveSettings();
 
 			new Notice(`Deleted ${deletedCount} local summaries`);
@@ -339,6 +354,7 @@ export class SettingsTab extends PluginSettingTab {
 			// Trigger fresh sync
 			await this.plugin.syncService.sync();
 
+			// eslint-disable-next-line @typescript-eslint/no-deprecated -- required for Obsidian minAppVersion 1.7.2
 			this.display();
 		} catch (error) {
 			console.error("Force refresh failed:", error);

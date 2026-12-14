@@ -14,6 +14,14 @@ import { ImportModal } from "./views/import-modal";
 import { StatusBarManager } from "./views/status-bar";
 import { SyncService } from "./services/sync";
 import { SettingsTab, DEFAULT_SETTINGS, type SpeakNotesSettings } from "./settings";
+import type { SpeakNotesNote } from "./types/speaknotes";
+
+const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "wav", "ogg", "webm", "aac", "flac"]);
+const VIDEO_EXTENSIONS = new Set(["mp4", "mov", "webm", "mkv", "avi"]);
+const EMBED_CACHE_TTL_MS = 60_000;
+const EMBED_CACHE_MAX = 50;
+const FRONTMATTER_DEBOUNCE_MS = 2_000;
+const SELF_WRITE_SUPPRESS_MS = 1_500;
 
 export default class SpeakNotesPlugin extends Plugin {
 	settings: SpeakNotesSettings = DEFAULT_SETTINGS;
@@ -21,6 +29,10 @@ export default class SpeakNotesPlugin extends Plugin {
 	syncService!: SyncService;
 	statusBarManager!: StatusBarManager;
 	settingsTab!: SettingsTab;
+	private startupSyncTimeoutId: number | null = null;
+	private pendingFrontmatterTimers = new Map<string, number>();
+	private recentlyTouchedPaths = new Map<string, number>();
+	private embedCache = new Map<string, { note: SpeakNotesNote; fetchedAt: number }>();
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
@@ -40,8 +52,8 @@ export default class SpeakNotesPlugin extends Plugin {
 			apiKey: this.settings.apiKey,
 		});
 
-		// Initialize sync service
-		this.syncService = new SyncService(this.app, this.api, this.settings);
+		// Initialize sync service (pass saveSettings so incremental sync cursor persists across restarts)
+		this.syncService = new SyncService(this.app, this.api, this.settings, () => this.saveSettings());
 
 		// Initialize status bar
 		this.statusBarManager = new StatusBarManager(this, this.syncService);
@@ -160,14 +172,16 @@ export default class SpeakNotesPlugin extends Plugin {
 			void this.handleAuthCallback(params);
 		});
 
-		// Auto-sync on startup if configured
+		// Auto-sync on startup after Obsidian layout is ready so startup indexing isn't contended
 		if (this.settings.autoSync && this.isConnected()) {
-			// Delay sync to allow Obsidian to fully load
-			this.registerInterval(
-				window.setTimeout(() => {
-					void this.syncService.sync();
-				}, 5000)
-			);
+			this.app.workspace.onLayoutReady(() => {
+				this.startupSyncTimeoutId = window.setTimeout(() => {
+					this.startupSyncTimeoutId = null;
+					if (this.isConnected()) {
+						void this.syncService.sync();
+					}
+				}, 5000);
+			});
 		}
 
 		// Start periodic sync if configured
@@ -178,8 +192,22 @@ export default class SpeakNotesPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		if (this.startupSyncTimeoutId !== null) {
+			window.clearTimeout(this.startupSyncTimeoutId);
+			this.startupSyncTimeoutId = null;
+		}
+		for (const timerId of this.pendingFrontmatterTimers.values()) {
+			window.clearTimeout(timerId);
+		}
+		this.pendingFrontmatterTimers.clear();
+		this.recentlyTouchedPaths.clear();
+		this.embedCache.clear();
 		this.syncService.stopPeriodicSync();
 		this.statusBarManager.destroy();
+	}
+
+	clearEmbedCache(): void {
+		this.embedCache.clear();
 	}
 
 	async loadSettings(): Promise<void> {
@@ -207,6 +235,8 @@ export default class SpeakNotesPlugin extends Plugin {
 		delete this.settings.firebaseToken;
 		if (wasConnected) {
 			this.settings.userId = "";
+			this.settings.userEmail = "";
+			this.settings.lastSyncCursor = "";
 			new Notice("The plugin was updated. Reconnect your account in the plugin settings.");
 		}
 		await this.saveData(this.settings);
@@ -235,9 +265,21 @@ export default class SpeakNotesPlugin extends Plugin {
 
 	async renderSpeakNotesEmbed(source: string, el: HTMLElement): Promise<void> {
 		const noteId = source.trim();
+		if (!noteId) return;
 
 		try {
-			const note = await this.api.getNote(noteId);
+			const cached = this.embedCache.get(noteId);
+			let note: SpeakNotesNote;
+			if (cached && Date.now() - cached.fetchedAt < EMBED_CACHE_TTL_MS) {
+				note = cached.note;
+			} else {
+				note = await this.api.getNote(noteId);
+				if (this.embedCache.size >= EMBED_CACHE_MAX) {
+					const oldestKey = this.embedCache.keys().next().value;
+					if (oldestKey !== undefined) this.embedCache.delete(oldestKey);
+				}
+				this.embedCache.set(noteId, { note, fetchedAt: Date.now() });
+			}
 
 			const container = el.createDiv({ cls: "speaknotes-embed" });
 			container.createEl("h4", { text: note.title });
@@ -257,13 +299,11 @@ export default class SpeakNotesPlugin extends Plugin {
 	}
 
 	isAudioFile(file: TFile): boolean {
-		const audioExtensions = ["mp3", "m4a", "wav", "ogg", "webm", "aac", "flac"];
-		return audioExtensions.includes(file.extension.toLowerCase());
+		return AUDIO_EXTENSIONS.has(file.extension.toLowerCase());
 	}
 
 	isVideoFile(file: TFile): boolean {
-		const videoExtensions = ["mp4", "mov", "webm", "mkv", "avi"];
-		return videoExtensions.includes(file.extension.toLowerCase());
+		return VIDEO_EXTENSIONS.has(file.extension.toLowerCase());
 	}
 
 	/**
@@ -290,11 +330,17 @@ export default class SpeakNotesPlugin extends Plugin {
 	async completeConnection(result: { apiKey: string; userId: string; email: string }): Promise<void> {
 		const { apiKey, userId, email } = result;
 		try {
+			const switchedAccount = Boolean(this.settings.userId && this.settings.userId !== userId);
 			this.settings.apiKey = apiKey;
 			this.settings.userId = userId;
 			this.settings.userEmail = email || "";
+			if (switchedAccount) {
+				this.settings.lastSyncTimestamp = 0;
+				this.settings.lastSyncCursor = "";
+			}
 
 			await this.saveSettings();
+			this.clearEmbedCache();
 			setSentryUser({ id: userId, email: email || undefined });
 
 			this.api.setApiKey(apiKey);
@@ -321,6 +367,7 @@ export default class SpeakNotesPlugin extends Plugin {
 				this.syncService.startPeriodicSync();
 			}
 
+			// eslint-disable-next-line @typescript-eslint/no-deprecated -- required for Obsidian minAppVersion 1.7.2
 			this.settingsTab.display();
 			new Notice("Successfully connected!");
 		} catch (error) {
@@ -341,95 +388,101 @@ export default class SpeakNotesPlugin extends Plugin {
 	}
 
 	/**
-	 * Handle file modification for two-way sync
-	 * Updates the "updated" timestamp in frontmatter when a synced file is edited
+	 * Handle file modification for two-way sync.
+	 * Uses metadataCache to skip non-synced files with zero disk I/O, ignores SyncService writes,
+	 * and debounces per-file frontmatter timestamp updates so typing never thrashes disk.
 	 */
-	private isUpdatingFrontmatter = false;
+	private isSelfTriggeredModify(path: string): boolean {
+		if (this.syncService.isWritingPath(path)) return true;
+		const touchedAt = this.recentlyTouchedPaths.get(path);
+		if (touchedAt === undefined) return false;
+		if (Date.now() - touchedAt < SELF_WRITE_SUPPRESS_MS) return true;
+		this.recentlyTouchedPaths.delete(path);
+		return false;
+	}
 
 	async handleFileModification(file: TFile): Promise<void> {
-		// Prevent recursive updates when we modify the frontmatter
-		if (this.isUpdatingFrontmatter) return;
-
-		// Only process markdown files in the export folder
-		if (!file.path.startsWith(this.settings.exportFolder)) return;
 		if (file.extension !== "md") return;
+		if (!this.syncService.isInExportFolder(file.path)) return;
+		if (this.isSelfTriggeredModify(file.path)) return;
 
-		try {
-			const content = await this.app.vault.read(file);
-
-			// Check if this is a synced SpeakNotes file (has speaknotes_id in frontmatter)
-			const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/);
-			if (!frontmatterMatch) return;
-
-			const frontmatter = frontmatterMatch[1];
-			if (!frontmatter.includes("speaknotes_id:")) return;
-
-			// Update the "updated" timestamp in frontmatter
-			const newTimestamp = new Date().toISOString();
-
-			// Replace the updated field in frontmatter
-			const updatedRegex = /updated:\s*\S+/;
-			if (updatedRegex.test(frontmatter)) {
-				const newFrontmatter = frontmatter.replace(updatedRegex, `updated: ${newTimestamp}`);
-				const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${newFrontmatter}\n---`);
-
-				// Only update if content changed (avoid infinite loop)
-				if (newContent !== content) {
-					this.isUpdatingFrontmatter = true;
-					await this.app.vault.modify(file, newContent);
-					this.isUpdatingFrontmatter = false;
-				}
-			}
-		} catch (error) {
-			this.isUpdatingFrontmatter = false;
-			console.error("Failed to update frontmatter timestamp:", error);
-		}
+		await this.scheduleFrontmatterTimestampUpdate(file);
 	}
 
 	/**
-	 * Handle file rename for two-way sync
-	 * Updates the "updated" timestamp when a synced file is renamed (title change)
+	 * Handle file rename for two-way sync.
+	 * Updates the "updated" timestamp when a synced file is renamed (title change).
 	 */
 	async handleFileRename(file: TFile, oldPath: string): Promise<void> {
-		// Prevent recursive updates
-		if (this.isUpdatingFrontmatter) return;
-
-		// Only process markdown files
 		if (file.extension !== "md") return;
 
-		// Check if old or new path is in the export folder
 		const inExportFolder =
-			file.path.startsWith(this.settings.exportFolder) ||
-			oldPath.startsWith(this.settings.exportFolder);
+			this.syncService.isInExportFolder(file.path) ||
+			this.syncService.isInExportFolder(oldPath);
 		if (!inExportFolder) return;
+		if (this.isSelfTriggeredModify(file.path)) return;
 
+		// Transfer any pending timer from oldPath to new path
+		const prevTimer = this.pendingFrontmatterTimers.get(oldPath);
+		if (prevTimer !== undefined) {
+			window.clearTimeout(prevTimer);
+			this.pendingFrontmatterTimers.delete(oldPath);
+		}
+
+		await this.scheduleFrontmatterTimestampUpdate(file);
+	}
+
+	private async scheduleFrontmatterTimestampUpdate(file: TFile): Promise<void> {
+		// Fast O(1) check via Obsidian metadataCache before touching disk
+		const cache = this.app.metadataCache.getFileCache(file);
+		let noteId: string | undefined;
+		if (cache) {
+			const rawId: unknown = cache.frontmatter?.speaknotes_id;
+			const parsedId =
+				typeof rawId === "string"
+					? rawId.trim()
+					: typeof rawId === "number"
+						? String(rawId)
+						: "";
+			if (!parsedId) return;
+			noteId = parsedId;
+		} else {
+			const meta = await this.syncService.readFrontmatterMeta(file);
+			if (!meta.id) return;
+			noteId = meta.id;
+		}
+
+		this.syncService.markLocalChange(noteId);
+
+		const existingTimer = this.pendingFrontmatterTimers.get(file.path);
+		if (existingTimer !== undefined) {
+			window.clearTimeout(existingTimer);
+		}
+
+		const path = file.path;
+		const timerId = window.setTimeout(() => {
+			this.pendingFrontmatterTimers.delete(path);
+			void this.flushFrontmatterTimestamp(file);
+		}, FRONTMATTER_DEBOUNCE_MS);
+		this.pendingFrontmatterTimers.set(path, timerId);
+	}
+
+	private async flushFrontmatterTimestamp(file: TFile): Promise<void> {
+		if (this.syncService.isWritingPath(file.path)) return;
 		try {
-			const content = await this.app.vault.read(file);
-
-			// Check if this is a synced SpeakNotes file
-			const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/);
-			if (!frontmatterMatch) return;
-
-			const frontmatter = frontmatterMatch[1];
-			if (!frontmatter.includes("speaknotes_id:")) return;
-
-			// Update the "updated" timestamp in frontmatter
-			const newTimestamp = new Date().toISOString();
-
-			const updatedRegex = /updated:\s*\S+/;
-			if (updatedRegex.test(frontmatter)) {
-				const newFrontmatter = frontmatter.replace(updatedRegex, `updated: ${newTimestamp}`);
-				const newContent = content.replace(/^---\n[\s\S]*?\n---/, `---\n${newFrontmatter}\n---`);
-
-				if (newContent !== content) {
-					this.isUpdatingFrontmatter = true;
-					await this.app.vault.modify(file, newContent);
-					this.isUpdatingFrontmatter = false;
+			this.recentlyTouchedPaths.set(file.path, Date.now());
+			await this.app.fileManager.processFrontMatter(
+				file,
+				(frontmatter: Record<string, unknown>) => {
+					if (!frontmatter.speaknotes_id) return;
+					if ("updated" in frontmatter) {
+						frontmatter.updated = new Date().toISOString();
+					}
 				}
-			}
+			);
+			this.recentlyTouchedPaths.set(file.path, Date.now());
 		} catch (error) {
-			this.isUpdatingFrontmatter = false;
-			console.error("Failed to update frontmatter timestamp on rename:", error);
+			console.error("Failed to update frontmatter timestamp:", error);
 		}
 	}
 }

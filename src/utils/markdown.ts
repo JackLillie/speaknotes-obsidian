@@ -23,6 +23,31 @@ import type {
 	FlashCardsData,
 } from "../types/speaknotes";
 
+const FORMAT_LABELS: Record<ContentFormat, string> = {
+	note: "Note",
+	transcript: "Transcript",
+	bulletpoints: "Bullet Points",
+	"blog-post": "Blog Post",
+	"tweet-thread": "Tweet Thread",
+	"linkedin-article": "LinkedIn Article",
+	"meeting-notes": "Meeting Notes",
+	"news-article": "News Article",
+	"qa-format": "Q&A Format",
+	"presentation-slides": "Presentation Slides",
+	"book-summary": "Book Summary",
+	"email-newsletter": "Email Newsletter",
+	"video-script": "Video Script",
+	"flash-cards": "Flash Cards",
+};
+
+function pushBulletList(out: string[], items: readonly string[], trailing: string): void {
+	for (let i = 0; i < items.length; i++) {
+		if (i > 0) out.push("\n");
+		out.push("- ", items[i]);
+	}
+	out.push(trailing);
+}
+
 /**
  * Convert structured content to Markdown based on format
  * Returns formatted markdown string for Obsidian
@@ -69,357 +94,368 @@ export function structuredContentToMarkdown(content: StructuredContent): string 
  * Note format - simple content with optional key points
  */
 function noteToMarkdown(data: NoteData): string {
-	let md = data.content + "\n";
-
-	if (data.keyPoints && data.keyPoints.length > 0) {
-		md += "\n### Key Points\n\n";
-		md += data.keyPoints.map((point) => `- ${point}`).join("\n") + "\n";
+	if (!data.keyPoints || data.keyPoints.length === 0) {
+		return `${data.content}\n`;
 	}
-
-	return md;
+	const out: string[] = [data.content, "\n\n### Key Points\n\n"];
+	pushBulletList(out, data.keyPoints, "\n");
+	return out.join("");
 }
 
 /**
  * Transcript format - segments with optional speakers and timestamps
  */
 function transcriptToMarkdown(data: TranscriptData): string {
-	let md = "";
+	const out: string[] = [];
 
-	for (const segment of data.segments) {
-		if (segment.speaker || segment.timestamp) {
-			const parts = [];
-			if (segment.speaker) parts.push(`**${segment.speaker}**`);
-			if (segment.timestamp) parts.push(`*${segment.timestamp}*`);
-			md += parts.join(" ") + "\n";
+	for (let i = 0; i < data.segments.length; i++) {
+		const segment = data.segments[i];
+		if (segment.speaker && segment.timestamp) {
+			out.push(`**${segment.speaker}** *${segment.timestamp}*\n`);
+		} else if (segment.speaker) {
+			out.push(`**${segment.speaker}**\n`);
+		} else if (segment.timestamp) {
+			out.push(`*${segment.timestamp}*\n`);
 		}
-		md += segment.text + "\n\n";
+		out.push(segment.text, "\n\n");
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Bullet points format - simple list or sectioned lists
  */
 function bulletPointsToMarkdown(data: BulletPointsData): string {
-	let md = "";
+	const out: string[] = [];
 
 	if (data.sections && data.sections.length > 0) {
-		for (const section of data.sections) {
+		for (let i = 0; i < data.sections.length; i++) {
+			const section = data.sections[i];
 			if (section.heading) {
-				md += `### ${section.heading}\n\n`;
+				out.push(`### ${section.heading}\n\n`);
 			}
-			md += section.points.map((p) => `- ${p}`).join("\n") + "\n\n";
+			pushBulletList(out, section.points, "\n\n");
 		}
 	} else if (data.points && data.points.length > 0) {
-		md = data.points.map((p) => `- ${p}`).join("\n") + "\n";
+		pushBulletList(out, data.points, "\n");
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Blog post format - headline, intro, sections, conclusion
  */
 function blogPostToMarkdown(data: BlogPostData): string {
-	let md = `## ${data.headline}\n\n`;
-	md += `${data.introduction}\n\n`;
+	const out: string[] = [`## ${data.headline}\n\n`, `${data.introduction}\n\n`];
 
-	for (const section of data.sections) {
-		md += `### ${section.heading}\n\n`;
-		md += `${section.content}\n\n`;
+	for (let i = 0; i < data.sections.length; i++) {
+		const section = data.sections[i];
+		out.push(`### ${section.heading}\n\n`, `${section.content}\n\n`);
 	}
 
 	if (data.conclusion) {
-		md += `### Conclusion\n\n${data.conclusion}\n`;
+		out.push(`### Conclusion\n\n${data.conclusion}\n`);
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Tweet thread format - numbered tweets
  */
 function tweetThreadToMarkdown(data: TweetThreadData): string {
-	let md = `**Thread: ${data.threadTopic}**\n\n`;
+	const out: string[] = [`**Thread: ${data.threadTopic}**\n\n`];
 
-	data.tweets.forEach((tweet, index) => {
+	for (let i = 0; i < data.tweets.length; i++) {
+		const tweet = data.tweets[i];
 		const prefix = tweet.isHook ? "🧵 " : "";
-		md += `${index + 1}/ ${prefix}${tweet.content}\n\n`;
-	});
+		out.push(`${i + 1}/ ${prefix}${tweet.content}\n\n`);
+	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * LinkedIn article format - professional content with key points
  */
 function linkedInArticleToMarkdown(data: LinkedInArticleData): string {
-	let md = `## ${data.headline}\n\n`;
-	md += `${data.hook}\n\n`;
+	const out: string[] = [`## ${data.headline}\n\n`, `${data.hook}\n\n`];
 
 	if (data.keyPoints && data.keyPoints.length > 0) {
-		md += `### Key Insights\n\n`;
-		for (const point of data.keyPoints) {
-			md += `**${point.point}**\n`;
+		out.push("### Key Insights\n\n");
+		for (let i = 0; i < data.keyPoints.length; i++) {
+			const point = data.keyPoints[i];
+			out.push(`**${point.point}**\n`);
 			if (point.elaboration) {
-				md += `${point.elaboration}\n`;
+				out.push(`${point.elaboration}\n`);
 			}
-			md += "\n";
+			out.push("\n");
 		}
 	}
 
-	md += `${data.conclusion}\n`;
+	out.push(`${data.conclusion}\n`);
 
 	if (data.hashtags && data.hashtags.length > 0) {
-		md += "\n" + data.hashtags.map((h) => `#${h}`).join(" ") + "\n";
+		out.push("\n");
+		for (let i = 0; i < data.hashtags.length; i++) {
+			if (i > 0) out.push(" ");
+			out.push(`#${data.hashtags[i]}`);
+		}
+		out.push("\n");
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Meeting notes format - structured meeting documentation
  */
 function meetingNotesToMarkdown(data: MeetingNotesData): string {
-	let md = "";
+	const out: string[] = [];
 
 	if (data.meetingTitle) {
-		md += `## ${data.meetingTitle}\n\n`;
+		out.push(`## ${data.meetingTitle}\n\n`);
 	}
 
 	if (data.attendees && data.attendees.length > 0) {
-		md += `### Attendees\n`;
-		md += data.attendees.map((a) => `- ${a}`).join("\n") + "\n\n";
+		out.push("### Attendees\n");
+		pushBulletList(out, data.attendees, "\n\n");
 	}
 
 	if (data.discussionPoints && data.discussionPoints.length > 0) {
-		md += `### Discussion Points\n\n`;
-		for (const point of data.discussionPoints) {
-			md += `#### ${point.topic}\n`;
-			md += point.notes.map((n) => `- ${n}`).join("\n") + "\n";
+		out.push("### Discussion Points\n\n");
+		for (let i = 0; i < data.discussionPoints.length; i++) {
+			const point = data.discussionPoints[i];
+			out.push(`#### ${point.topic}\n`);
+			pushBulletList(out, point.notes, "\n");
 			if (point.decisions && point.decisions.length > 0) {
-				md += `\n**Decisions:**\n`;
-				md += point.decisions.map((d) => `- ${d}`).join("\n") + "\n";
+				out.push("\n**Decisions:**\n");
+				pushBulletList(out, point.decisions, "\n");
 			}
-			md += "\n";
+			out.push("\n");
 		}
 	}
 
 	if (data.actionItems && data.actionItems.length > 0) {
-		md += `### Action Items\n`;
-		for (const item of data.actionItems) {
-			let line = `- [ ] ${item.task}`;
-			if (item.assignee) line += ` (@${item.assignee})`;
-			if (item.dueDate) line += ` - Due: ${item.dueDate}`;
-			if (item.priority) line += ` [${item.priority}]`;
-			md += line + "\n";
+		out.push("### Action Items\n");
+		for (let i = 0; i < data.actionItems.length; i++) {
+			const item = data.actionItems[i];
+			out.push(`- [ ] ${item.task}`);
+			if (item.assignee) out.push(` (@${item.assignee})`);
+			if (item.dueDate) out.push(` - Due: ${item.dueDate}`);
+			if (item.priority) out.push(` [${item.priority}]`);
+			out.push("\n");
 		}
-		md += "\n";
+		out.push("\n");
 	}
 
 	if (data.nextSteps && data.nextSteps.length > 0) {
-		md += `### Next Steps\n`;
-		md += data.nextSteps.map((s) => `- ${s}`).join("\n") + "\n";
+		out.push("### Next Steps\n");
+		pushBulletList(out, data.nextSteps, "\n");
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * News article format - journalistic structure
  */
 function newsArticleToMarkdown(data: NewsArticleData): string {
-	let md = `## ${data.headline}\n\n`;
+	const out: string[] = [`## ${data.headline}\n\n`];
 
 	if (data.subheadline) {
-		md += `*${data.subheadline}*\n\n`;
+		out.push(`*${data.subheadline}*\n\n`);
 	}
 
-	md += `${data.lead}\n\n`;
+	out.push(`${data.lead}\n\n`);
 
 	if (data.body && data.body.length > 0) {
-		for (const section of data.body) {
+		for (let i = 0; i < data.body.length; i++) {
+			const section = data.body[i];
 			if (section.heading) {
-				md += `### ${section.heading}\n\n`;
+				out.push(`### ${section.heading}\n\n`);
 			}
-			md += section.paragraphs.join("\n\n") + "\n\n";
+			out.push(section.paragraphs.join("\n\n"), "\n\n");
 		}
 	}
 
 	if (data.quotes && data.quotes.length > 0) {
-		md += `### Notable Quotes\n\n`;
-		for (const quote of data.quotes) {
-			md += `> "${quote.text}"`;
+		out.push("### Notable Quotes\n\n");
+		for (let i = 0; i < data.quotes.length; i++) {
+			const quote = data.quotes[i];
+			out.push(`> "${quote.text}"`);
 			if (quote.attribution) {
-				md += ` — ${quote.attribution}`;
+				out.push(` — ${quote.attribution}`);
 			}
-			md += "\n\n";
+			out.push("\n\n");
 		}
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Q&A format - question and answer pairs
  */
 function qaFormatToMarkdown(data: QAFormatData): string {
-	let md = `## ${data.topic}\n\n`;
+	const out: string[] = [`## ${data.topic}\n\n`];
 
-	for (const pair of data.pairs) {
-		md += `### Q: ${pair.question}\n\n`;
-		md += `**A:** ${pair.answer}\n\n`;
+	for (let i = 0; i < data.pairs.length; i++) {
+		const pair = data.pairs[i];
+		out.push(`### Q: ${pair.question}\n\n`, `**A:** ${pair.answer}\n\n`);
 		if (pair.followUp) {
-			md += `*Follow-up: ${pair.followUp}*\n\n`;
+			out.push(`*Follow-up: ${pair.followUp}*\n\n`);
 		}
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Presentation slides format - slide-by-slide breakdown
  */
 function presentationSlidesToMarkdown(data: PresentationSlidesData): string {
-	let md = `## Presentation (${data.totalSlides} slides)\n\n`;
+	const out: string[] = [`## Presentation (${data.totalSlides} slides)\n\n`];
 
-	for (const slide of data.slides) {
-		md += `### Slide ${slide.slideNumber}: ${slide.title}\n\n`;
+	for (let i = 0; i < data.slides.length; i++) {
+		const slide = data.slides[i];
+		out.push(`### Slide ${slide.slideNumber}: ${slide.title}\n\n`);
 		if (slide.subtitle) {
-			md += `*${slide.subtitle}*\n\n`;
+			out.push(`*${slide.subtitle}*\n\n`);
 		}
 		if (slide.bullets && slide.bullets.length > 0) {
-			md += slide.bullets.map((b) => `- ${b}`).join("\n") + "\n\n";
+			pushBulletList(out, slide.bullets, "\n\n");
 		}
 		if (slide.speakerNotes) {
-			md += `> **Speaker Notes:** ${slide.speakerNotes}\n\n`;
+			out.push(`> **Speaker Notes:** ${slide.speakerNotes}\n\n`);
 		}
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Book summary format - comprehensive book overview
  */
 function bookSummaryToMarkdown(data: BookSummaryData): string {
-	let md = "";
+	const out: string[] = [];
 
 	if (data.bookTitle) {
-		md += `## ${data.bookTitle}\n\n`;
+		out.push(`## ${data.bookTitle}\n\n`);
 	}
 	if (data.author) {
-		md += `*by ${data.author}*\n\n`;
+		out.push(`*by ${data.author}*\n\n`);
 	}
 
-	md += `### Overview\n\n${data.overview}\n\n`;
+	out.push(`### Overview\n\n${data.overview}\n\n`);
 
 	if (data.mainThemes && data.mainThemes.length > 0) {
-		md += `### Main Themes\n\n`;
-		for (const theme of data.mainThemes) {
-			md += `**${theme.theme}**\n${theme.description}\n\n`;
+		out.push("### Main Themes\n\n");
+		for (let i = 0; i < data.mainThemes.length; i++) {
+			const theme = data.mainThemes[i];
+			out.push(`**${theme.theme}**\n${theme.description}\n\n`);
 		}
 	}
 
 	if (data.keyTakeaways && data.keyTakeaways.length > 0) {
-		md += `### Key Takeaways\n\n`;
-		md += data.keyTakeaways.map((t) => `- ${t}`).join("\n") + "\n\n";
+		out.push("### Key Takeaways\n\n");
+		pushBulletList(out, data.keyTakeaways, "\n\n");
 	}
 
 	if (data.quotes && data.quotes.length > 0) {
-		md += `### Notable Quotes\n\n`;
-		for (const quote of data.quotes) {
-			md += `> "${quote.text}"`;
+		out.push("### Notable Quotes\n\n");
+		for (let i = 0; i < data.quotes.length; i++) {
+			const quote = data.quotes[i];
+			out.push(`> "${quote.text}"`);
 			if (quote.context) {
-				md += ` *(${quote.context})*`;
+				out.push(` *(${quote.context})*`);
 			}
-			md += "\n\n";
+			out.push("\n\n");
 		}
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Email newsletter format - email-style content
  */
 function emailNewsletterToMarkdown(data: EmailNewsletterData): string {
-	let md = `## ${data.subject}\n\n`;
+	const out: string[] = [`## ${data.subject}\n\n`];
 
 	if (data.greeting) {
-		md += `${data.greeting}\n\n`;
+		out.push(`${data.greeting}\n\n`);
 	}
 
-	for (const section of data.sections) {
+	for (let i = 0; i < data.sections.length; i++) {
+		const section = data.sections[i];
 		if (section.heading) {
-			md += `### ${section.heading}\n\n`;
+			out.push(`### ${section.heading}\n\n`);
 		}
-		md += `${section.content}\n\n`;
+		out.push(`${section.content}\n\n`);
 	}
 
 	if (data.ctaText) {
-		md += `**${data.ctaText}**\n\n`;
+		out.push(`**${data.ctaText}**\n\n`);
 	}
 
-	md += `${data.signOff}\n`;
+	out.push(`${data.signOff}\n`);
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Video script format - scene-by-scene breakdown
  */
 function videoScriptToMarkdown(data: VideoScriptData): string {
-	let md = `## ${data.title}\n\n`;
+	const out: string[] = [`## ${data.title}\n\n`];
 
 	if (data.duration) {
-		md += `*Duration: ${data.duration}*\n\n`;
+		out.push(`*Duration: ${data.duration}*\n\n`);
 	}
 
-	for (const scene of data.scenes) {
-		md += `### Scene ${scene.sceneNumber}`;
+	for (let i = 0; i < data.scenes.length; i++) {
+		const scene = data.scenes[i];
+		out.push(`### Scene ${scene.sceneNumber}`);
 		if (scene.timestamp) {
-			md += ` (${scene.timestamp})`;
+			out.push(` (${scene.timestamp})`);
 		}
-		md += "\n\n";
-
-		md += `**Narration:**\n${scene.narration}\n\n`;
+		out.push("\n\n", `**Narration:**\n${scene.narration}\n\n`);
 
 		if (scene.visualCues) {
-			md += `**Visual Cues:**\n${scene.visualCues}\n\n`;
+			out.push(`**Visual Cues:**\n${scene.visualCues}\n\n`);
 		}
 	}
 
 	if (data.callToAction) {
-		md += `### Call to Action\n\n${data.callToAction}\n`;
+		out.push(`### Call to Action\n\n${data.callToAction}\n`);
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
  * Flash cards format - study cards with Q&A
  */
 function flashCardsToMarkdown(data: FlashCardsData): string {
-	let md = `## ${data.topic}\n\n`;
-	md += `*${data.totalCards} cards*\n\n`;
+	const out: string[] = [`## ${data.topic}\n\n`, `*${data.totalCards} cards*\n\n`];
 
-	for (const card of data.cards) {
-		md += `### Card ${card.id}`;
+	for (let i = 0; i < data.cards.length; i++) {
+		const card = data.cards[i];
+		out.push(`### Card ${card.id}`);
 		if (card.category) {
-			md += ` (${card.category})`;
+			out.push(` (${card.category})`);
 		}
-		md += "\n\n";
-		md += `**Q:** ${card.front}\n\n`;
-		md += `**A:** ${card.back}\n\n`;
+		out.push("\n\n", `**Q:** ${card.front}\n\n`, `**A:** ${card.back}\n\n`);
 		if (card.hint) {
-			md += `*Hint: ${card.hint}*\n\n`;
+			out.push(`*Hint: ${card.hint}*\n\n`);
 		}
-		md += "---\n\n";
+		out.push("---\n\n");
 	}
 
-	return md;
+	return out.join("");
 }
 
 /**
@@ -443,21 +479,5 @@ export function getFormattedContent(note: SpeakNotesNote): string {
  * Get format label for display
  */
 export function getFormatLabel(format: ContentFormat): string {
-	const labels: Record<ContentFormat, string> = {
-		note: "Note",
-		transcript: "Transcript",
-		bulletpoints: "Bullet Points",
-		"blog-post": "Blog Post",
-		"tweet-thread": "Tweet Thread",
-		"linkedin-article": "LinkedIn Article",
-		"meeting-notes": "Meeting Notes",
-		"news-article": "News Article",
-		"qa-format": "Q&A Format",
-		"presentation-slides": "Presentation Slides",
-		"book-summary": "Book Summary",
-		"email-newsletter": "Email Newsletter",
-		"video-script": "Video Script",
-		"flash-cards": "Flash Cards",
-	};
-	return labels[format] || format;
+	return FORMAT_LABELS[format] || format;
 }

@@ -3,9 +3,15 @@
  * Export multiple or all notes from SpeakNotes to Obsidian vault
  */
 
-import { App, Modal, Notice, Setting } from "obsidian";
+import { App, Modal, Notice, Setting, TFile } from "obsidian";
 import type SpeakNotesPlugin from "../main";
 import type { SpeakNotesNote, SpeakNotesFolder } from "../types/speaknotes";
+
+const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+	month: "short",
+	day: "numeric",
+	year: "numeric",
+});
 
 export class BulkExportModal extends Modal {
 	plugin: SpeakNotesPlugin;
@@ -17,6 +23,14 @@ export class BulkExportModal extends Modal {
 	filterFolder: string | null = null;
 	filterStatus: string = "Done";
 	selectAll = false;
+
+	private exportedById = new Map<string, TFile>();
+	private exportedBasenames = new Set<string>();
+	private itemCheckboxes = new Map<string, HTMLInputElement>();
+	private selectAllCheckboxEl: HTMLInputElement | null = null;
+	private selectionCountEl: HTMLElement | null = null;
+	private exportBtnEl: HTMLButtonElement | null = null;
+	private visibleNoteIds: string[] = [];
 
 	constructor(app: App, plugin: SpeakNotesPlugin) {
 		super(app);
@@ -33,26 +47,37 @@ export class BulkExportModal extends Modal {
 		const loadingEl = contentEl.createDiv("speaknotes-loading");
 		loadingEl.createEl("p", { text: "Loading summaries..." });
 
-		await this.loadNotes();
+		await this.loadNotes(true);
 		this.render();
 	}
 
-	async loadNotes(): Promise<void> {
+	async loadNotes(includeFolders = false): Promise<void> {
 		try {
-			// Use API client instead of direct Firestore access
-			const foldersResponse = await this.plugin.api.getObsidianFolders();
-			this.folders = foldersResponse.data.map((f) => ({
-				id: f.id,
-				name: f.name,
-				parentId: f.parentId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-			}));
+			const [foldersResponse, notesResponse, exportedIndex] = await Promise.all([
+				includeFolders || this.folders.length === 0
+					? this.plugin.api.getObsidianFolders()
+					: Promise.resolve(null),
+				this.plugin.api.getObsidianNotes({
+					status: this.filterStatus || undefined,
+					includeTranscript: this.plugin.settings.includeTranscription,
+				}),
+				this.plugin.syncService.getExportedIndex(),
+			]);
 
-			const notesResponse = await this.plugin.api.getObsidianNotes({
-				status: this.filterStatus || undefined,
-			});
+			if (foldersResponse) {
+				const now = new Date();
+				this.folders = foldersResponse.data.map((f) => ({
+					id: f.id,
+					name: f.name,
+					parentId: f.parentId,
+					createdAt: now,
+					updatedAt: now,
+				}));
+			}
+
 			this.notes = notesResponse.data;
+			this.exportedById = exportedIndex.byId;
+			this.exportedBasenames = exportedIndex.basenames;
 			this.isLoading = false;
 		} catch (error) {
 			console.error("Failed to load notes:", error);
@@ -64,6 +89,7 @@ export class BulkExportModal extends Modal {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass("speaknotes-bulk-export-modal");
+		this.itemCheckboxes.clear();
 
 		contentEl.createEl("h2", { text: "Bulk export summaries" });
 
@@ -100,16 +126,18 @@ export class BulkExportModal extends Modal {
 				this.filterStatus = value;
 				this.isLoading = true;
 				this.render();
-				await this.loadNotes();
+				await this.loadNotes(false);
 				this.render();
 			});
 		});
 
 		// Filter notes
-		let filteredNotes = this.notes;
-		if (this.filterFolder) {
-			filteredNotes = filteredNotes.filter((n) => n.folderId === this.filterFolder);
-		}
+		const filteredNotes = this.filterFolder
+			? this.notes.filter((n) => n.folderId === this.filterFolder)
+			: this.notes;
+		this.visibleNoteIds = filteredNotes.map((n) => n.id);
+		this.selectAll =
+			filteredNotes.length > 0 && filteredNotes.every((n) => this.selectedNotes.has(n.id));
 
 		// Select all checkbox
 		const selectAllEl = contentEl.createDiv("speaknotes-select-all");
@@ -117,15 +145,24 @@ export class BulkExportModal extends Modal {
 			type: "checkbox",
 			attr: { id: "select-all" },
 		});
+		this.selectAllCheckboxEl = selectAllCheckbox;
 		selectAllCheckbox.checked = this.selectAll;
 		selectAllCheckbox.onchange = () => {
 			this.selectAll = selectAllCheckbox.checked;
 			if (this.selectAll) {
-				filteredNotes.forEach((n) => this.selectedNotes.add(n.id));
+				for (const id of this.visibleNoteIds) {
+					this.selectedNotes.add(id);
+					const cb = this.itemCheckboxes.get(id);
+					if (cb) cb.checked = true;
+				}
 			} else {
-				this.selectedNotes.clear();
+				for (const id of this.visibleNoteIds) {
+					this.selectedNotes.delete(id);
+					const cb = this.itemCheckboxes.get(id);
+					if (cb) cb.checked = false;
+				}
 			}
-			this.render();
+			this.updateSelectionUi();
 		};
 		selectAllEl.createEl("label", {
 			text: `Select all (${filteredNotes.length} summaries)`,
@@ -141,15 +178,17 @@ export class BulkExportModal extends Modal {
 				text: "No summaries found",
 			});
 		} else {
-			for (const note of filteredNotes) {
-				this.renderNoteItem(listEl, note);
+			const frag = createFragment();
+			for (let i = 0; i < filteredNotes.length; i++) {
+				frag.appendChild(this.createNoteItemEl(filteredNotes[i]));
 			}
+			listEl.appendChild(frag);
 		}
 
 		// Selection count and export button
 		const actionsEl = contentEl.createDiv("speaknotes-bulk-actions");
 
-		actionsEl.createSpan({
+		this.selectionCountEl = actionsEl.createSpan({
 			cls: "speaknotes-selection-count",
 			text: `${this.selectedNotes.size} summaries selected`,
 		});
@@ -158,6 +197,7 @@ export class BulkExportModal extends Modal {
 			cls: "mod-cta",
 			text: this.isExporting ? "Exporting..." : "Export selected",
 		});
+		this.exportBtnEl = exportBtn;
 		exportBtn.disabled = this.selectedNotes.size === 0 || this.isExporting;
 		exportBtn.onclick = () => this.exportSelected();
 
@@ -167,22 +207,38 @@ export class BulkExportModal extends Modal {
 		cancelBtn.onclick = () => this.close();
 	}
 
-	renderNoteItem(container: HTMLElement, note: SpeakNotesNote): void {
-		const itemEl = container.createDiv("speaknotes-bulk-item");
+	private updateSelectionUi(): void {
+		if (this.selectionCountEl) {
+			this.selectionCountEl.textContent = `${this.selectedNotes.size} summaries selected`;
+		}
+		if (this.exportBtnEl) {
+			this.exportBtnEl.disabled = this.selectedNotes.size === 0 || this.isExporting;
+			this.exportBtnEl.textContent = this.isExporting ? "Exporting..." : "Export selected";
+		}
+		if (this.selectAllCheckboxEl) {
+			this.selectAll =
+				this.visibleNoteIds.length > 0 &&
+				this.visibleNoteIds.every((id) => this.selectedNotes.has(id));
+			this.selectAllCheckboxEl.checked = this.selectAll;
+		}
+	}
+
+	private createNoteItemEl(note: SpeakNotesNote): HTMLElement {
+		const itemEl = createDiv("speaknotes-bulk-item");
 
 		const checkbox = itemEl.createEl("input", {
 			type: "checkbox",
 			attr: { id: `note-${note.id}` },
 		});
 		checkbox.checked = this.selectedNotes.has(note.id);
+		this.itemCheckboxes.set(note.id, checkbox);
 		checkbox.onchange = () => {
 			if (checkbox.checked) {
 				this.selectedNotes.add(note.id);
 			} else {
 				this.selectedNotes.delete(note.id);
-				this.selectAll = false;
 			}
-			this.render();
+			this.updateSelectionUi();
 		};
 
 		const labelEl = itemEl.createEl("label", {
@@ -200,54 +256,47 @@ export class BulkExportModal extends Modal {
 		metaEl.createSpan({ text: note.type });
 		metaEl.createSpan({ text: " • " });
 		metaEl.createSpan({
-			text: new Date(note.dateCreated).toLocaleDateString(),
+			text: DATE_FORMATTER.format(new Date(note.dateCreated)),
 		});
 
-		// Check if already exported
-		const existingFile = this.checkIfExported(note);
-		if (existingFile) {
+		// O(1) check against pre-indexed export folder contents
+		if (this.checkIfExported(note)) {
 			itemEl.createSpan({
 				cls: "speaknotes-bulk-item-exists",
 				text: "Already in vault",
 			});
 		}
+
+		return itemEl;
 	}
 
 	checkIfExported(note: SpeakNotesNote): boolean {
-		const baseFolder = this.plugin.settings.exportFolder || "SpeakNotes";
-		const files = this.app.vault.getMarkdownFiles();
-
-		for (const file of files) {
-			if (file.path.startsWith(baseFolder)) {
-				// Quick check - would need to read file for accurate check
-				const sanitizedTitle = note.title
-					.replace(/[\\/:*?"<>|#^[\]]/g, "-")
-					.trim()
-					.slice(0, 100);
-				if (file.basename === sanitizedTitle) {
-					return true;
-				}
-			}
-		}
-		return false;
+		if (this.exportedById.has(note.id)) return true;
+		const sanitizedTitle = this.plugin.syncService.sanitizeFilename(note.title);
+		return this.exportedBasenames.has(sanitizedTitle);
 	}
 
 	async exportSelected(): Promise<void> {
-		if (this.selectedNotes.size === 0) return;
+		if (this.selectedNotes.size === 0 || this.isExporting) return;
 
 		this.isExporting = true;
-		this.render();
+		this.updateSelectionUi();
 
 		const folderMap = new Map(this.folders.map((f) => [f.id, f]));
+		const notesById = new Map(this.notes.map((n) => [n.id, n]));
+		const exportContext = {
+			localNotes: this.exportedById,
+			ensuredFolders: new Set<string>(),
+		};
 		let successCount = 0;
 		let errorCount = 0;
 
 		for (const noteId of this.selectedNotes) {
-			const note = this.notes.find((n) => n.id === noteId);
+			const note = notesById.get(noteId);
 			if (!note) continue;
 
 			try {
-				await this.plugin.syncService.exportNoteToVault(note, folderMap);
+				await this.plugin.syncService.exportNoteToVault(note, folderMap, exportContext);
 				successCount++;
 			} catch (error) {
 				console.error(`Failed to export note ${noteId}:`, error);
@@ -267,6 +316,10 @@ export class BulkExportModal extends Modal {
 	}
 
 	onClose(): void {
+		this.itemCheckboxes.clear();
+		this.selectAllCheckboxEl = null;
+		this.selectionCountEl = null;
+		this.exportBtnEl = null;
 		this.contentEl.empty();
 	}
 }

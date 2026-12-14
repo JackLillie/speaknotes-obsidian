@@ -30,10 +30,20 @@ export type NoteStatus = "Uploading" | "Transcribing" | "Summarizing" | "Done" |
 /**
  * Note type values (matches Firestore type field)
  */
-export type NoteType = "audio" | "video" | "youtube" | "pdf";
+export type NoteType =
+	| "audio"
+	| "video"
+	| "youtube"
+	| "pdf"
+	| "document"
+	| "text"
+	| "link"
+	| "meeting"
+	| "phone_call"
+	| "import";
 
 /**
- * SpeakNotes note from Firestore
+ * SpeakNotes note from API v1
  */
 export interface SpeakNotesNote {
 	id: string;
@@ -41,21 +51,24 @@ export interface SpeakNotesNote {
 	summary: string;
 	originalTranscription: string;
 	status: NoteStatus;
+	state?: string;
 	type: NoteType;
-	structuredContent?: StructuredContent;
-	folderId?: string;
+	structuredContent?: StructuredContent | null;
+	folderId?: string | null;
 	folderName?: string; // Provided by API when fetching notes
 	isPinned?: boolean;
-	pinnedAt?: Date;
+	pinnedAt?: Date | string | null;
 	dateCreated: Date | string;
 	updatedAt: Date | string;
 	audioFileName?: string;
 	duration?: number;
-	format?: string; // Content format when returned from API
+	durationSeconds?: number | null;
+	format?: string; // Content format when returned from obsidian notes API
+	styleId?: string; // Style id when returned from /v1/notes/:id
 	// Integration references
 	notionPageId?: string;
-	notionExportedAt?: Date;
-	obsidianExportedAt?: Date;
+	notionExportedAt?: Date | string | null;
+	obsidianExportedAt?: Date | string | null;
 }
 
 /**
