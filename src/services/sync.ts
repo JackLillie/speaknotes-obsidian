@@ -301,7 +301,7 @@ export class SyncService {
 			if (code === "AUTH_EXPIRED") {
 				new Notice("Session expired. Please reconnect in plugin settings.");
 			} else {
-				captureException(error, { stage: "sync", userId: this.settings.userId });
+				captureException(error, { stage: "sync" });
 				new Notice(`Sync failed - ${(error as Error).message}`);
 			}
 		} finally {

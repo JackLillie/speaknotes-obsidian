@@ -4,6 +4,7 @@
  */
 
 import { App, PluginSettingTab, Setting, Notice, Modal } from "obsidian";
+import { resetDiagnostics } from "./lib/sentry";
 import type SpeakNotesPlugin from "./main";
 import type { ContentFormat } from "./types/speaknotes";
 import { CONTENT_FORMATS } from "./types/plugin";
@@ -292,6 +293,7 @@ export class SettingsTab extends PluginSettingTab {
 	}
 
 	async handleDisconnect(): Promise<void> {
+		resetDiagnostics();
 		// Revoke this vault's key on the server; other vaults stay connected.
 		try {
 			await this.plugin.api.revokeKey();

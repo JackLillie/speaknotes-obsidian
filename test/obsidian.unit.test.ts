@@ -75,7 +75,7 @@ const { webUrlFor } = await import("../src/settings");
 const { getFormattedContent, structuredContentToMarkdown, getFormatLabel } = await import(
 	"../src/utils/markdown"
 );
-const { initSentry, isSentryInitialized, setSentryUser, addBreadcrumb } = await import(
+const { initSentry, isSentryInitialized, pluginFailure, resetDiagnostics } = await import(
 	"../src/lib/sentry"
 );
 const { DEFAULT_SETTINGS } = await import("../src/types/plugin");
@@ -869,10 +869,14 @@ describe("obsidian markdown generation", () => {
 });
 
 describe("obsidian sentry lazy startup", () => {
-	test("initSentry, setSentryUser, and addBreadcrumb do not eagerly instantiate BrowserClient", () => {
+	test("initialization stays lazy and failures omit private fields", () => {
 		initSentry("2.0.0");
-		setSentryUser({ id: "u1", email: "test@example.com" });
-		addBreadcrumb("startup");
+		const e = new Error("private");
+		e.stack = "private\n    at f (plugin:speaknotes:2:6)\n    at private (file:///private/notes.js:1:3)";
+		const event = pluginFailure(e, "private");
+		expect(JSON.stringify(event)).not.toContain("private");
+		expect(event.tags).toEqual({ source: "obsidian", operation: "plugin" });
+		resetDiagnostics();
 		expect(isSentryInitialized()).toBe(false);
 	});
 });

@@ -1,4 +1,7 @@
 import esbuild from "esbuild";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import process from "process";
 import builtins from "builtin-modules";
 
@@ -10,10 +13,14 @@ if you want to view the source, please visit the github repository of this plugi
 
 const prod = process.argv[2] === "production";
 
+const dsn = process.env.OBSIDIAN_SENTRY_DSN || "";
+if (dsn && !dsn.endsWith(".ingest.de.sentry.io/4510907382300753")) throw new Error("Wrong Sentry project");
+const upload = prod && dsn && process.env.SENTRY_AUTH_TOKEN;
 const context = await esbuild.context({
 	banner: {
 		js: banner,
 	},
+	define: { __OBSIDIAN_DSN__: JSON.stringify(dsn) },
 	entryPoints: ["src/main.ts"],
 	bundle: true,
 	external: [
@@ -35,15 +42,34 @@ const context = await esbuild.context({
 	format: "cjs",
 	target: "es2020",
 	logLevel: "info",
-	sourcemap: prod ? false : "inline",
+	sourcemap: upload ? "external" : prod ? false : "inline",
 	treeShaking: true,
 	outfile: "main.js",
 	minify: prod,
 });
 
 if (prod) {
-	await context.rebuild();
-	process.exit(0);
+	try {
+		await context.rebuild();
+	} finally {
+		await context.dispose();
+	}
+	if (upload) {
+		const version = JSON.parse(readFileSync("manifest.json", "utf8")).version;
+		// The CLI requires a directory and injects the matching Debug ID in-place.
+		// Limit that directory to the two artifacts from this build.
+		const dir = mkdtempSync(".sentry-upload-");
+		try {
+			copyFileSync("main.js", join(dir, "main.js"));
+			renameSync("main.js.map", join(dir, "main.js.map"));
+			execFileSync(process.env.SENTRY_CLI || "sentry-cli", ["sourcemaps", "upload", "--org", "jrl-software-ltd",
+				"--project", "speaknotes", "--release", `speaknotes-obsidian@${version}`, "--url-prefix", "app:///", dir], { stdio: "inherit" });
+			renameSync(join(dir, "main.js"), "main.js");
+		} finally {
+			rmSync("main.js.map", { force: true });
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
 } else {
 	await context.watch();
 }

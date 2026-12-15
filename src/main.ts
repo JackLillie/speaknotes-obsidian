@@ -5,7 +5,7 @@
 
 import { Notice, Plugin, TFile, MarkdownView } from "obsidian";
 import { SpeakNotesAPI } from "./api/client";
-import { addBreadcrumb, captureException, initSentry, setSentryUser } from "./lib/sentry";
+import { captureException, initSentry, resetDiagnostics } from "./lib/sentry";
 import { SidebarView, VIEW_TYPE_SIDEBAR } from "./views/sidebar";
 import { RecorderModal } from "./views/recorder";
 import { ExportModal } from "./views/export-modal";
@@ -39,12 +39,6 @@ export default class SpeakNotesPlugin extends Plugin {
 		await this.migrateLegacyAuth();
 
 		initSentry(this.manifest.version);
-		if (this.settings.userId) {
-			setSentryUser({
-				id: this.settings.userId,
-				email: this.settings.userEmail || undefined,
-			});
-		}
 
 		// Initialize API client
 		this.api = new SpeakNotesAPI({
@@ -192,6 +186,7 @@ export default class SpeakNotesPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		resetDiagnostics();
 		if (this.startupSyncTimeoutId !== null) {
 			window.clearTimeout(this.startupSyncTimeoutId);
 			this.startupSyncTimeoutId = null;
@@ -312,7 +307,6 @@ export default class SpeakNotesPlugin extends Plugin {
 	 */
 	async handleAuthCallback(params: Record<string, string>): Promise<void> {
 		const code = params.code;
-		addBreadcrumb("auth callback received", { hasCode: !!code, hasLegacyToken: !!params.token });
 		if (!code) {
 			new Notice(params.token ? "Copy the code shown on speaknotes.io into the plugin settings to connect." : "Login failed, please try again.");
 			return;
@@ -335,13 +329,13 @@ export default class SpeakNotesPlugin extends Plugin {
 			this.settings.userId = userId;
 			this.settings.userEmail = email || "";
 			if (switchedAccount) {
+				resetDiagnostics();
 				this.settings.lastSyncTimestamp = 0;
 				this.settings.lastSyncCursor = "";
 			}
 
 			await this.saveSettings();
 			this.clearEmbedCache();
-			setSentryUser({ id: userId, email: email || undefined });
 
 			this.api.setApiKey(apiKey);
 
@@ -349,7 +343,7 @@ export default class SpeakNotesPlugin extends Plugin {
 				await this.api.connectObsidian(this.app.vault.getName());
 			} catch (error) {
 				console.error("Failed to register Obsidian integration:", error);
-				captureException(error, { stage: "connectObsidian", userId });
+				captureException(error, { stage: "connectObsidian" });
 			}
 
 			this.statusBarManager.setConnected(true);
@@ -360,7 +354,7 @@ export default class SpeakNotesPlugin extends Plugin {
 				this.statusBarManager.setStatus("success");
 			} catch (error) {
 				this.statusBarManager.setStatus("error");
-				captureException(error, { stage: "initial sync", userId });
+				captureException(error, { stage: "initial sync" });
 			}
 
 			if (this.settings.syncInterval > 0) {
@@ -371,7 +365,7 @@ export default class SpeakNotesPlugin extends Plugin {
 			this.settingsTab.display();
 			new Notice("Successfully connected!");
 		} catch (error) {
-			captureException(error, { stage: "completeConnection", userId });
+			captureException(error, { stage: "completeConnection" });
 			new Notice("Login failed, please try again.");
 		}
 	}

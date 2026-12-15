@@ -1,19 +1,9 @@
-import {
-	BrowserClient,
-	Scope,
-	defaultStackParser,
-	getDefaultIntegrations,
-	makeFetchTransport,
-} from "@sentry/browser";
+import { BrowserClient, Scope, defaultStackParser, makeFetchTransport } from "@sentry/browser";
+import { requestUrl } from "obsidian";
 
-const DSN =
-	"https://8d34b5fb91f08be40a51eee79adc86ee@o4510858594484224.ingest.de.sentry.io/4511043803742288";
-const MAX_BUFFERED_BREADCRUMBS = 20;
-
+declare const __OBSIDIAN_DSN__: string;
 let scope: Scope | null = null;
-let configuredRelease: string | null = null;
-let pendingUser: { id?: string; email?: string } | null = null;
-const pendingBreadcrumbs: Array<{ message: string; data?: Record<string, unknown> }> = [];
+let configuredRelease = "";
 
 /**
  * Expected "please connect / reconnect" UX — not product bugs.
@@ -41,92 +31,52 @@ function isExpectedError(error: unknown): boolean {
 	return EXPECTED_AUTH_ERROR.test(message) || EXPECTED_TRANSCRIPTION_ERROR.test(message);
 }
 
-function ensureScope(): Scope | null {
-	if (scope) return scope;
-	if (!configuredRelease) return null;
-
-	// Strip integrations that would auto-instrument or hijack global handlers.
-	// We only want explicit captureException calls so we don't accidentally
-	// report Obsidian's own runtime errors or other plugins' bugs.
-	const integrations = getDefaultIntegrations({}).filter(
-		(i) =>
-			i.name !== "GlobalHandlers" &&
-			i.name !== "TryCatch" &&
-			i.name !== "Breadcrumbs" &&
-			i.name !== "BrowserApiErrors"
-	);
-
-	const client = new BrowserClient({
-		dsn: DSN,
-		release: `speaknotes-obsidian@${configuredRelease}`,
-		environment: "production",
-		integrations,
-		transport: makeFetchTransport,
-		stackParser: defaultStackParser,
-	});
-
-	scope = new Scope();
-	scope.setClient(client);
-	client.init();
-	scope.setTag("source", "obsidian-plugin");
-	if (pendingUser) scope.setUser(pendingUser);
-	for (const crumb of pendingBreadcrumbs) {
-		scope.addBreadcrumb({ message: crumb.message, data: crumb.data, level: "info" });
-	}
-	pendingBreadcrumbs.length = 0;
-	return scope;
+// No global integrations, identity, vault paths, breadcrumbs, request data or arbitrary error strings.
+export function resetDiagnostics(): void {
+	scope = null;
 }
 
-/**
- * Records release metadata without eagerly instantiating Sentry's BrowserClient at plugin startup.
- * The client is initialized lazily on the first captureException() call.
- */
 export function initSentry(release: string): void {
-	configuredRelease = release;
+	resetDiagnostics();
+	configuredRelease = /^\d+\.\d+\.\d+$/.test(release) ? release : "";
 }
 
 export function isSentryInitialized(): boolean {
 	return scope !== null;
 }
 
-export function setSentryUser(user: { id?: string; email?: string } | null): void {
-	pendingUser = user;
-	if (scope) {
-		scope.setUser(user);
-	}
+const stages = new Set(["connectObsidian", "sync", "load sidebar notes", "exchange connect code",
+	"initial sync", "completeConnection", "start recording", "voice memo upload", "import single file"]);
+
+export function pluginFailure(error: unknown, stage: unknown) {
+	const operation = typeof stage === "string" && stages.has(stage) ? stage : "plugin";
+	const frames = error instanceof Error && error.stack ? defaultStackParser(error.stack)
+		.filter(f => f.filename === "plugin:speaknotes" || f.filename?.endsWith("/speaknotes/main.js"))
+		.map(f => ({ filename: "app:///main.js", lineno: f.lineno, colno: f.colno, in_app: true })) : [];
+	return {
+		tags: { source: "obsidian", operation },
+		exception: { values: [{ type: "PluginError", value: operation, stacktrace: frames.length ? { frames } : undefined }] },
+	};
 }
 
-export function captureException(
-	error: unknown,
-	context?: Record<string, unknown>
-): void {
-	if (isExpectedError(error)) {
-		return;
+export function captureException(error: unknown, context?: { stage?: string }): void {
+	if (isExpectedError(error) || !configuredRelease || typeof __OBSIDIAN_DSN__ === "undefined" || !__OBSIDIAN_DSN__) return;
+	if (!scope) {
+		const client = new BrowserClient({
+			dsn: __OBSIDIAN_DSN__, release: `speaknotes-obsidian@${configuredRelease}`, environment: "production",
+			integrations: [], transport: makeFetchTransport, stackParser: defaultStackParser,
+			maxBreadcrumbs: 0, sendClientReports: false,
+			beforeSend: e => ({ type: undefined, event_id: e.event_id, timestamp: e.timestamp, release: e.release,
+				environment: "production", platform: "javascript", level: "error", tags: { source: "obsidian", operation: e.tags?.operation }, exception: e.exception }),
+		});
+		scope = new Scope();
+		scope.setClient(client);
+		client.init();
 	}
-	const activeScope = ensureScope();
-	if (!activeScope) {
-		console.error("[speaknotes] sentry not initialised:", error);
-		return;
-	}
-	if (context) {
-		const child = activeScope.clone();
-		child.setExtras(context);
-		child.captureException(error);
-	} else {
-		activeScope.captureException(error);
-	}
-}
-
-export function addBreadcrumb(
-	message: string,
-	data?: Record<string, unknown>
-): void {
-	if (scope) {
-		scope.addBreadcrumb({ message, data, level: "info" });
-		return;
-	}
-	if (pendingBreadcrumbs.length >= MAX_BUFFERED_BREADCRUMBS) {
-		pendingBreadcrumbs.shift();
-	}
-	pendingBreadcrumbs.push({ message, data });
+	const id = scope.captureEvent(pluginFailure(error, context?.stage));
+	void requestUrl({
+		url: "https://api.speaknotes.io/events", method: "POST", contentType: "application/json",
+		body: JSON.stringify({ events: [{ name: "error", source: "obsidian", app_version: configuredRelease,
+			properties: { context: "plugin", sentry_event_id: id } }] }),
+	}).catch(() => { /* An offline vault must still work. */ });
 }
