@@ -48,11 +48,17 @@ export function isSentryInitialized(): boolean {
 const stages = new Set(["connectObsidian", "sync", "load sidebar notes", "exchange connect code",
 	"initial sync", "completeConnection", "start recording", "voice memo upload", "import single file"]);
 
+// Normalize the CLI's registration stack and error frames identically. This keeps
+// the source map association without passing a filesystem path to Sentry.
+function pluginFrames(stack: string) {
+	return defaultStackParser(stack)
+		.filter(f => f.filename === "plugin:speaknotes" || f.filename?.endsWith("/speaknotes/main.js"))
+		.map(f => ({ filename: "app:///main.js", lineno: f.lineno, colno: f.colno, in_app: true }));
+}
+
 export function pluginFailure(error: unknown, stage: unknown) {
 	const operation = typeof stage === "string" && stages.has(stage) ? stage : "plugin";
-	const frames = error instanceof Error && error.stack ? defaultStackParser(error.stack)
-		.filter(f => f.filename === "plugin:speaknotes" || f.filename?.endsWith("/speaknotes/main.js"))
-		.map(f => ({ filename: "app:///main.js", lineno: f.lineno, colno: f.colno, in_app: true })) : [];
+	const frames = error instanceof Error && error.stack ? pluginFrames(error.stack) : [];
 	return {
 		tags: { source: "obsidian", operation },
 		exception: { values: [{ type: "PluginError", value: operation, stacktrace: frames.length ? { frames } : undefined }] },
@@ -64,10 +70,13 @@ export function captureException(error: unknown, context?: { stage?: string }): 
 	if (!scope) {
 		const client = new BrowserClient({
 			dsn: __OBSIDIAN_DSN__, release: `speaknotes-obsidian@${configuredRelease}`, environment: "production",
-			integrations: [], transport: makeFetchTransport, stackParser: defaultStackParser,
+			integrations: [], transport: makeFetchTransport, stackParser: pluginFrames,
+			transportOptions: { fetchOptions: { credentials: "omit", referrerPolicy: "no-referrer" } },
 			maxBreadcrumbs: 0, sendClientReports: false,
 			beforeSend: e => ({ type: undefined, event_id: e.event_id, timestamp: e.timestamp, release: e.release,
-				environment: "production", platform: "javascript", level: "error", tags: { source: "obsidian", operation: e.tags?.operation }, exception: e.exception }),
+				environment: "production", platform: "javascript", level: "error",
+				debug_meta: { images: e.debug_meta?.images?.filter(image => image.type === "sourcemap" && image.code_file === "app:///main.js" && /^[a-f0-9-]{36}$/i.test(image.debug_id)) },
+				tags: { source: "obsidian", operation: e.tags?.operation }, exception: e.exception }),
 		});
 		scope = new Scope();
 		scope.setClient(client);

@@ -14,7 +14,7 @@ Transcribe and summarize audio directly in your Obsidian vault. Record voice mem
 
 ## Requirements
 
-- An Obsidian vault on Obsidian 1.5.0 or newer (desktop or mobile)
+- An Obsidian vault on Obsidian 1.7.2 or newer (desktop or mobile)
 - A free or paid SpeakNotes account at [speaknotes.io](https://speaknotes.io)
 
 ## Install
@@ -58,7 +58,9 @@ Upgrading from 1.x: version 2.0 talks to the SpeakNotes API v1 with a per-vault 
 
 ## Privacy
 
-The plugin only sends audio you explicitly record or import. Your vault contents are never read by SpeakNotes. The plugin keeps one API key for this vault in the plugin's settings; you can revoke it by disconnecting, or from the integrations page in your SpeakNotes settings. See the [SpeakNotes privacy policy](https://speaknotes.io/privacy) for details on how we handle the data we do receive.
+SpeakNotes receives the recordings and files you choose to upload. When you sync, edits to the titles, summaries and pinned status of linked notes can sync back to SpeakNotes. The plugin stores a key in this vault’s settings. Disconnect the vault or revoke the key in your SpeakNotes integration settings to stop access.
+
+If a plugin action fails, SpeakNotes receives a diagnostic event and Sentry receives an error report. Reports identify the action, plugin version and location in the plugin code. They exclude vault paths, note contents, recordings, account details and the original error message. The plugin does not record your screen or monitor other plugins. See the [SpeakNotes privacy policy](https://speaknotes.io/privacy).
 
 ## Support
 

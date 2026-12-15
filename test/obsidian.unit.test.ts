@@ -876,6 +876,9 @@ describe("obsidian sentry lazy startup", () => {
 		const event = pluginFailure(e, "private");
 		expect(JSON.stringify(event)).not.toContain("private");
 		expect(event.tags).toEqual({ source: "obsidian", operation: "plugin" });
+		expect(event.exception.values[0]?.stacktrace?.frames).toEqual([
+			{ filename: "app:///main.js", lineno: 2, colno: 6, in_app: true },
+		]);
 		resetDiagnostics();
 		expect(isSentryInitialized()).toBe(false);
 	});
